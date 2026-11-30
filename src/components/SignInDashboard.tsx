@@ -4,7 +4,8 @@ import {
   fetchRegisteredTeachers,
   registerTeacherAccount,
   registerStudentAccount,
-  loginStudentAccount
+  loginStudentAccount,
+  ensureTeacherSyncedToCloud
 } from '../lib/supabase';
 import {
   GraduationCap,
@@ -22,7 +23,8 @@ import {
   Eye,
   EyeOff,
   ChevronDown,
-  IdCard
+  IdCard,
+  RefreshCw
 } from 'lucide-react';
 
 interface SignInDashboardProps {
@@ -48,6 +50,8 @@ export const SignInDashboard: React.FC<SignInDashboardProps> = ({
   const [lastName, setLastName] = useState('');
   const [section, setSection] = useState('');
   const [selectedTeacherId, setSelectedTeacherId] = useState('');
+  const [manualTeacherName, setManualTeacherName] = useState('');
+  const [manualTeacherEmail, setManualTeacherEmail] = useState('');
   const [studentPassword, setStudentPassword] = useState('');
   const [showStudentPassword, setShowStudentPassword] = useState(false);
   const [studentError, setStudentError] = useState('');
@@ -70,10 +74,10 @@ export const SignInDashboard: React.FC<SignInDashboardProps> = ({
   const [teacherSuccess, setTeacherSuccess] = useState('');
   const [isSubmittingTeacher, setIsSubmittingTeacher] = useState(false);
 
-  // Load registered teachers on mount
+  // Load registered teachers on mount and whenever student registration or role changes
   useEffect(() => {
     loadTeachers();
-  }, []);
+  }, [selectedRole, studentMode]);
 
   const loadTeachers = async () => {
     setIsLoadingTeachers(true);
@@ -110,12 +114,17 @@ export const SignInDashboard: React.FC<SignInDashboardProps> = ({
         setStudentError('Please enter your Year and Section.');
         return;
       }
+      const isManualTeacher = selectedTeacherId === '__MANUAL__';
       if (!selectedTeacherId) {
         if (teachers.length === 0) {
-          setStudentError('No registered teacher accounts found in the system yet. Please ask your teacher to register in the TEACHER TAB first.');
+          setStudentError('Please click Refresh to check for registered teachers, or choose "Enter Teacher Name Manually" below.');
         } else {
-          setStudentError('Please select your assigned Teacher from the dropdown list.');
+          setStudentError('Please select your assigned Teacher from the dropdown list (or choose manual entry).');
         }
+        return;
+      }
+      if (isManualTeacher && !manualTeacherName.trim()) {
+        setStudentError('Please type your Teacher\'s Full Name.');
         return;
       }
       if (!studentPassword.trim()) {
@@ -123,7 +132,9 @@ export const SignInDashboard: React.FC<SignInDashboardProps> = ({
         return;
       }
 
-      const assignedTeacher = teachers.find((t) => t.id === selectedTeacherId);
+      const assignedTeacher = isManualTeacher
+        ? undefined
+        : teachers.find((t) => t.id === selectedTeacherId);
 
       setIsSubmittingStudent(true);
       const res = await registerStudentAccount({
@@ -133,8 +144,12 @@ export const SignInDashboard: React.FC<SignInDashboardProps> = ({
         lastName: lastName.trim(),
         section: section.trim(),
         teacherId: assignedTeacher?.id || '',
-        teacherName: assignedTeacher?.fullName || 'Assigned Teacher',
-        teacherEmail: assignedTeacher?.email || '',
+        teacherName: isManualTeacher
+          ? manualTeacherName.trim()
+          : (assignedTeacher?.fullName || 'Assigned Teacher'),
+        teacherEmail: isManualTeacher
+          ? manualTeacherEmail.trim().toLowerCase()
+          : (assignedTeacher?.email || ''),
         password: studentPassword.trim()
       });
       setIsSubmittingStudent(false);
@@ -245,34 +260,48 @@ export const SignInDashboard: React.FC<SignInDashboardProps> = ({
       setIsSubmittingTeacher(false);
 
       if (res.success && res.teacher) {
-        setTeacherSuccess(`Teacher account registered for ${res.teacher.fullName}! Opening dashboard...`);
+        setTeacherSuccess(
+          res.syncedToCloud
+            ? `Teacher account registered & synced to cloud for ${res.teacher.fullName}! Your name is now visible to students. Opening dashboard...`
+            : `Teacher account registered for ${res.teacher.fullName}! ${res.syncWarning || ''} Opening dashboard...`
+        );
         await loadTeachers();
         setTimeout(() => {
           onTeacherSignIn(res.teacher!);
-        }, 800);
+        }, 900);
       } else {
         setTeacherError(res.error || 'Failed to register teacher account.');
       }
     } else {
-      // Teacher Sign In
+      // Teacher Sign In — always fetch latest teachers from cloud + local cache
       if (!teacherEmail.trim()) {
         setTeacherError('Please enter your DepEd QC email.');
         return;
       }
 
-      const found = teachers.find(
+      setIsSubmittingTeacher(true);
+      const latestTeachers = await fetchRegisteredTeachers();
+      setTeachers(latestTeachers);
+
+      const found = latestTeachers.find(
         (t) => t.email.toLowerCase() === teacherEmail.trim().toLowerCase()
       );
 
       if (!found) {
-        setTeacherError('No registered teacher account found with this email. Please register your account above.');
+        setIsSubmittingTeacher(false);
+        setTeacherError('No registered teacher account found with this email. Please register your account below.');
         return;
       }
 
       if (found.password && teacherPassword && found.password !== teacherPassword) {
+        setIsSubmittingTeacher(false);
         setTeacherError('Incorrect password. Please verify your credentials or register a new account.');
         return;
       }
+
+      // Ensure this teacher's profile is published in Supabase so students on other devices see their name
+      await ensureTeacherSyncedToCloud(found);
+      setIsSubmittingTeacher(false);
 
       onTeacherSignIn(found);
     }
@@ -640,26 +669,42 @@ export const SignInDashboard: React.FC<SignInDashboardProps> = ({
                     />
                   </div>
 
-                  {/* 4. SELECT YOUR TEACHER (BASED STRICTLY ON REGISTERED ACCOUNTS) */}
-                  <div>
-                    <label className="block text-xs font-bold text-slate-300 mb-1.5 flex items-center justify-between">
-                      <span className="flex items-center gap-1.5">
+                  {/* 4. SELECT YOUR TEACHER (WITH REFRESH & MANUAL FALLBACK) */}
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-xs font-bold text-slate-300 flex items-center gap-1.5">
                         <Briefcase className="w-3.5 h-3.5 text-indigo-400" />
                         <span>SELECT YOUR TEACHER</span>
                         <span className="text-rose-400">*</span>
-                      </span>
-                      <span className="text-[11px] text-slate-400 font-normal">
-                        Selection based on registered teacher accounts
-                      </span>
-                    </label>
+                      </label>
+                      <button
+                        type="button"
+                        onClick={loadTeachers}
+                        disabled={isLoadingTeachers}
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-sky-400 hover:text-sky-300 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${isLoadingTeachers ? 'animate-spin' : ''}`} />
+                        <span>{isLoadingTeachers ? 'Checking...' : 'Refresh List'}</span>
+                      </button>
+                    </div>
                     <div className="relative">
                       <select
                         value={selectedTeacherId}
-                        onChange={(e) => setSelectedTeacherId(e.target.value)}
+                        onChange={(e) => {
+                          setSelectedTeacherId(e.target.value);
+                          setStudentError('');
+                        }}
                         className="w-full appearance-none bg-slate-950 border border-slate-800 rounded-xl px-4 py-3 text-sm text-slate-100 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition-all pr-10 cursor-pointer"
                       >
-                        {teachers.length === 0 ? (
-                          <option value="">-- No registered teachers available yet (Please ask teacher to register in Teacher Tab) --</option>
+                        {isLoadingTeachers && teachers.length === 0 ? (
+                          <option value="">-- Loading registered teachers from cloud... --</option>
+                        ) : teachers.length === 0 ? (
+                          <>
+                            <option value="">-- No registered teachers listed yet --</option>
+                            <option value="__MANUAL__" className="bg-slate-900 text-amber-300">
+                              + Enter Teacher Name Manually
+                            </option>
+                          </>
                         ) : (
                           <>
                             <option value="">-- Select Your Teacher --</option>
@@ -668,11 +713,62 @@ export const SignInDashboard: React.FC<SignInDashboardProps> = ({
                                 {t.fullName} — {t.department || 'DepEd QC ICT'} ({t.email})
                               </option>
                             ))}
+                            <option value="__MANUAL__" className="bg-slate-900 text-amber-300">
+                              + My teacher is not listed — Enter Teacher Name Manually
+                            </option>
                           </>
                         )}
                       </select>
                       <ChevronDown className="w-4 h-4 text-slate-400 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                     </div>
+
+                    {!isLoadingTeachers && teachers.length === 0 && selectedTeacherId !== '__MANUAL__' && (
+                      <div className="p-3 bg-amber-950/40 border border-amber-700/50 rounded-xl text-[11px] text-amber-200 flex flex-wrap items-center justify-between gap-2">
+                        <span>Teacher not appearing yet? Click Refresh or type your teacher&apos;s name manually.</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedTeacherId('__MANUAL__');
+                            setStudentError('');
+                          }}
+                          className="px-2.5 py-1 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 font-bold rounded-lg transition-colors cursor-pointer"
+                        >
+                          Type Teacher Name
+                        </button>
+                      </div>
+                    )}
+
+                    {selectedTeacherId === '__MANUAL__' && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3.5 bg-slate-950/80 border border-indigo-800/50 rounded-xl">
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-300 mb-1">
+                            TEACHER FULL NAME <span className="text-rose-400">*</span>
+                          </label>
+                          <input
+                            type="text"
+                            value={manualTeacherName}
+                            onChange={(e) => {
+                              setManualTeacherName(e.target.value);
+                              setStudentError('');
+                            }}
+                            placeholder="e.g. Ms. Shirlene Dela Cruz"
+                            className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-blue-500"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-300 mb-1">
+                            TEACHER DEPED EMAIL (OPTIONAL)
+                          </label>
+                          <input
+                            type="email"
+                            value={manualTeacherEmail}
+                            onChange={(e) => setManualTeacherEmail(e.target.value)}
+                            placeholder="e.g. teacher@depedqc.ph"
+                            className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-blue-500 font-mono"
+                          />
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   {/* 5. CREATE PASSWORD */}
@@ -1008,10 +1104,11 @@ export const SignInDashboard: React.FC<SignInDashboardProps> = ({
                   <div className="pt-2">
                     <button
                       type="submit"
-                      className="w-full py-3.5 px-6 bg-gradient-to-r from-indigo-600 to-indigo-700 hover:from-indigo-500 hover:to-indigo-600 text-white font-bold rounded-2xl shadow-xl shadow-indigo-600/25 flex items-center justify-center gap-2 text-sm transition-all cursor-pointer"
+                      disabled={isSubmittingTeacher}
+                      className="w-full py-3.5 px-6 bg-gradient-to-r from-indigo-600 to-indigo-700 hover:from-indigo-500 hover:to-indigo-600 text-white font-bold rounded-2xl shadow-xl shadow-indigo-600/25 flex items-center justify-center gap-2 text-sm transition-all cursor-pointer disabled:opacity-50"
                     >
                       <Lock className="w-4 h-4" />
-                      <span>Sign In to Teacher Dashboard</span>
+                      <span>{isSubmittingTeacher ? 'Signing In & Syncing...' : 'Sign In to Teacher Dashboard'}</span>
                     </button>
                   </div>
 

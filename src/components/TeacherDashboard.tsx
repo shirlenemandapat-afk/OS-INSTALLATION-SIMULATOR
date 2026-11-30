@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { TeacherAccount, EvaluationResult } from '../types';
-import { fetchStudentScoresFromSupabase } from '../lib/supabase';
+import { fetchStudentScoresFromSupabase, ensureTeacherSyncedToCloud } from '../lib/supabase';
 import {
   Briefcase,
   Users,
@@ -57,7 +57,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
   useEffect(() => {
     loadData();
-  }, []);
+    ensureTeacherSyncedToCloud(teacher).catch(() => {});
+  }, [teacher]);
 
   const loadData = async () => {
     setIsLoading(true);
@@ -299,16 +300,17 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
       // 1. Teacher Scope
       if (viewScope === 'my_students') {
-        const studentTeacherEmail = (record.student.teacherEmail || '').toLowerCase();
-        const studentTeacherName = (record.student.teacherName || '').toLowerCase();
-        const myEmail = teacher.email.toLowerCase();
-        const myName = teacher.fullName.toLowerCase();
+        const studentTeacherEmail = (record.student.teacherEmail || '').trim().toLowerCase();
+        const studentTeacherName = (record.student.teacherName || '').trim().toLowerCase();
+        const myEmail = teacher.email.trim().toLowerCase();
+        const myName = teacher.fullName.trim().toLowerCase();
 
         const isMatch =
-          studentTeacherEmail === myEmail ||
-          record.student.teacherId === teacher.id ||
-          studentTeacherName.includes(myName) ||
-          myName.includes(studentTeacherName);
+          (Boolean(studentTeacherEmail) && studentTeacherEmail === myEmail) ||
+          (Boolean(record.student.teacherId) && record.student.teacherId === teacher.id) ||
+          (Boolean(studentTeacherName) &&
+            Boolean(myName) &&
+            (studentTeacherName.includes(myName) || myName.includes(studentTeacherName)));
 
         if (!isMatch) return false;
       }

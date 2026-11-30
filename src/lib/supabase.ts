@@ -15,50 +15,359 @@ const LEGACY_PREFILLED_TEACHER_IDS = new Set([
   'teacher_maria'
 ]);
 
-export async function fetchRegisteredTeachers(): Promise<TeacherAccount[]> {
-  let teachers: TeacherAccount[] = [];
+const TEACHER_REGISTRY_MARKER = '__SYSTEM_TEACHER_REGISTRY__';
+const STUDENT_REGISTRY_MARKER = '__SYSTEM_STUDENT_REGISTRY__';
+const REGISTRY_OS_TYPE = 'REGISTRY';
 
-  // 1. Read from localStorage cache (filtering out any legacy prefilled teachers)
+function isRegistryRow(row: any): boolean {
+  if (!row) return false;
+  return (
+    row.task_title === TEACHER_REGISTRY_MARKER ||
+    row.task_title === STUDENT_REGISTRY_MARKER ||
+    row.os_type === REGISTRY_OS_TYPE ||
+    Boolean(row.details && typeof row.details === 'object' && row.details.registryType) ||
+    row.task?.title === TEACHER_REGISTRY_MARKER ||
+    row.task?.title === STUDENT_REGISTRY_MARKER
+  );
+}
+
+async function trySmartInsert(
+  tableName: string,
+  payload: Record<string, any>,
+  fallbackName = 'Anonymous'
+): Promise<{ success: boolean; error?: string }> {
+  let currentPayload = { ...payload };
+  let lastErrorMsg = '';
+
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const { error } = await supabase.from(tableName).insert([currentPayload]);
+
+    if (!error) {
+      return { success: true };
+    }
+
+    lastErrorMsg = error.message;
+
+    // Handle invalid UUID / integer syntax on id column (e.g., if table id is UUID/BIGINT)
+    if (
+      /invalid input syntax for type (uuid|bigint|integer|int\d)/i.test(error.message) &&
+      currentPayload.id !== undefined
+    ) {
+      delete currentPayload.id;
+      if (Object.keys(currentPayload).length === 0) break;
+      continue;
+    }
+
+    // Extract missing column name if schema cache missing error or column does not exist error
+    const missingMatch =
+      error.message.match(/Could not find the '([^']+)' column/i) ||
+      error.message.match(/column ["']([^"']+)["'] of relation ["'][^"']+["'] does not exist/i);
+
+    if (missingMatch && missingMatch[1] && currentPayload[missingMatch[1]] !== undefined) {
+      const missingCol = missingMatch[1];
+      delete currentPayload[missingCol];
+      if (Object.keys(currentPayload).length === 0) break;
+      continue;
+    }
+
+    // Handle NOT NULL constraint errors automatically
+    const nullMatch = error.message.match(/null value in column ["']([^"']+)["']/i);
+    if (nullMatch && nullMatch[1]) {
+      const nullCol = nullMatch[1];
+      let fallbackVal: any = fallbackName;
+      if (
+        nullCol.includes('time') ||
+        nullCol.includes('score') ||
+        nullCol.includes('percent') ||
+        nullCol.includes('total') ||
+        nullCol.includes('count')
+      ) {
+        fallbackVal = 0;
+      } else if (nullCol.includes('pass') || nullCol.includes('is_')) {
+        fallbackVal = false;
+      }
+      currentPayload[nullCol] = fallbackVal;
+      continue;
+    }
+
+    // Not a recoverable schema mismatch (e.g., table does not exist or RLS violation)
+    break;
+  }
+
+  return { success: false, error: lastErrorMsg };
+}
+
+function mergeTeacherIntoList(list: TeacherAccount[], candidate: TeacherAccount): void {
+  if (!candidate.email || LEGACY_PREFILLED_TEACHER_IDS.has(candidate.id)) return;
+  const normalizedEmail = candidate.email.trim().toLowerCase();
+  const idx = list.findIndex((t) => t.email.trim().toLowerCase() === normalizedEmail);
+  if (idx === -1) {
+    list.push({ ...candidate, email: normalizedEmail });
+  } else {
+    // Prefer richer metadata (e.g. password / employeeId / fullName) if existing entry was partial
+    const existing = list[idx];
+    list[idx] = {
+      ...existing,
+      id: existing.id || candidate.id,
+      fullName: existing.fullName && existing.fullName !== 'DepEd QC Teacher' ? existing.fullName : candidate.fullName,
+      department: existing.department || candidate.department,
+      employeeId: existing.employeeId || candidate.employeeId,
+      password: existing.password || candidate.password,
+      createdAt: existing.createdAt || candidate.createdAt
+    };
+  }
+}
+
+async function fetchCloudTeachersOnly(): Promise<TeacherAccount[]> {
+  const cloudTeachers: TeacherAccount[] = [];
+
+  // Source A: Dedicated `teachers` table
+  try {
+    const { data, error } = await supabase.from('teachers').select('*');
+    if (!error && data && data.length > 0) {
+      for (const row of data) {
+        if (LEGACY_PREFILLED_TEACHER_IDS.has(row.id)) continue;
+        const email = (row.email || '').trim().toLowerCase();
+        if (!email) continue;
+        mergeTeacherIntoList(cloudTeachers, {
+          id: String(row.id || `teacher_${email}`),
+          fullName: row.full_name || row.name || 'DepEd QC Teacher',
+          email,
+          department: row.department || 'ICT / CSS',
+          employeeId: row.employee_id || '',
+          password: row.password || '',
+          createdAt: row.created_at || new Date().toISOString()
+        });
+      }
+    }
+  } catch {
+    // Table may not exist yet; continue to fallback sources
+  }
+
+  // Source B: Automatic cloud registry fallback stored in `student_scores`
+  try {
+    const { data, error } = await supabase
+      .from('student_scores')
+      .select('*')
+      .eq('task_title', TEACHER_REGISTRY_MARKER);
+
+    if (!error && data && data.length > 0) {
+      for (const row of data) {
+        const embedded = row.details?.teacher;
+        const email = (embedded?.email || row.teacher_email || '').trim().toLowerCase();
+        const fullName = embedded?.fullName || row.teacher_name || row.full_name || row.student_name || row.name || '';
+        if (!email && !fullName) continue;
+        mergeTeacherIntoList(cloudTeachers, {
+          id: String(embedded?.id || row.id || `teacher_${email || fullName}`),
+          fullName: fullName || 'DepEd QC Teacher',
+          email: email || `${fullName.toLowerCase().replace(/\s+/g, '.')}@depedqc.ph`,
+          department: embedded?.department || row.section || 'ICT / CSS',
+          employeeId: embedded?.employeeId || '',
+          password: embedded?.password || '',
+          createdAt: embedded?.createdAt || row.created_at || new Date().toISOString()
+        });
+      }
+    }
+  } catch {
+    // Continue to next source
+  }
+
+  // Source C: Secondary fallback stored in `evaluations`
+  try {
+    const { data, error } = await supabase
+      .from('evaluations')
+      .select('*')
+      .eq('task_title', TEACHER_REGISTRY_MARKER);
+
+    if (!error && data && data.length > 0) {
+      for (const row of data) {
+        const email = (row.full_name || '').includes('@') ? row.full_name.trim().toLowerCase() : '';
+        const fullName = row.student_name || '';
+        if (!email || !fullName) continue;
+        mergeTeacherIntoList(cloudTeachers, {
+          id: String(row.grade || row.id || `teacher_${email}`),
+          fullName,
+          email,
+          department: row.section || 'ICT / CSS',
+          employeeId: '',
+          password: '',
+          createdAt: row.created_at || new Date().toISOString()
+        });
+      }
+    }
+  } catch {
+    // Ignore if table not present
+  }
+
+  return cloudTeachers;
+}
+
+export async function syncTeacherToCloud(
+  teacher: TeacherAccount
+): Promise<{ synced: boolean; error?: string }> {
+  const normalizedEmail = teacher.email.trim().toLowerCase();
+  if (!normalizedEmail) {
+    return { synced: false, error: 'Missing teacher email.' };
+  }
+
+  // Avoid duplicate cloud entries if already present
+  try {
+    const existingCloud = await fetchCloudTeachersOnly();
+    const alreadyInCloud = existingCloud.some(
+      (t) => t.email.trim().toLowerCase() === normalizedEmail
+    );
+    if (alreadyInCloud) {
+      return { synced: true };
+    }
+  } catch {
+    // Proceed to attempt insert
+  }
+
+  let lastError = '';
+
+  // 1. Try dedicated `teachers` table first
+  const teachersRes = await trySmartInsert(
+    'teachers',
+    {
+      id: teacher.id,
+      full_name: teacher.fullName,
+      name: teacher.fullName,
+      email: normalizedEmail,
+      department: teacher.department || 'Computer Systems Servicing / ICT',
+      employee_id: teacher.employeeId || '',
+      password: teacher.password || 'password123',
+      created_at: teacher.createdAt || new Date().toISOString()
+    },
+    teacher.fullName
+  );
+
+  if (teachersRes.success) {
+    return { synced: true };
+  }
+  lastError = teachersRes.error || lastError;
+
+  // 2. Automatic zero-SQL fallback: persist in existing `student_scores` table using system registry marker
+  const scoresRegistryRes = await trySmartInsert(
+    'student_scores',
+    {
+      student_name: teacher.fullName,
+      full_name: teacher.fullName,
+      name: teacher.fullName,
+      teacher_name: teacher.fullName,
+      teacher_email: normalizedEmail,
+      section: teacher.department || 'Computer Systems Servicing / ICT',
+      os_type: REGISTRY_OS_TYPE,
+      task_title: TEACHER_REGISTRY_MARKER,
+      total_earned: 0,
+      total_max: 0,
+      percentage: 0,
+      grade: 'TEACHER',
+      passed: true,
+      completion_time_seconds: 0,
+      details: {
+        registryType: 'teacher',
+        teacher: {
+          ...teacher,
+          email: normalizedEmail
+        }
+      }
+    },
+    teacher.fullName
+  );
+
+  if (scoresRegistryRes.success) {
+    return { synced: true };
+  }
+  lastError = scoresRegistryRes.error || lastError;
+
+  // 3. Secondary fallback: persist in `evaluations` table
+  const evalRegistryRes = await trySmartInsert(
+    'evaluations',
+    {
+      student_name: teacher.fullName,
+      full_name: normalizedEmail,
+      section: teacher.department || 'Computer Systems Servicing / ICT',
+      os_type: REGISTRY_OS_TYPE,
+      task_title: TEACHER_REGISTRY_MARKER,
+      score: 0,
+      grade: teacher.id,
+      passed: true
+    },
+    teacher.fullName
+  );
+
+  if (evalRegistryRes.success) {
+    return { synced: true };
+  }
+
+  return {
+    synced: false,
+    error: evalRegistryRes.error || lastError || 'Unable to sync teacher account to Supabase.'
+  };
+}
+
+export async function ensureTeacherSyncedToCloud(
+  teacher?: TeacherAccount
+): Promise<{ synced: boolean; error?: string }> {
+  let primaryResult: { synced: boolean; error?: string } = { synced: true };
+
+  if (teacher) {
+    primaryResult = await syncTeacherToCloud(teacher);
+  }
+
+  // Also quietly sync any other teachers cached locally on this browser
   try {
     const local = localStorage.getItem('depedqc_registered_teachers');
     if (local) {
       const parsed: TeacherAccount[] = JSON.parse(local);
-      const filtered = parsed.filter(t => !LEGACY_PREFILLED_TEACHER_IDS.has(t.id));
-      if (filtered.length !== parsed.length) {
-        localStorage.setItem('depedqc_registered_teachers', JSON.stringify(filtered));
+      for (const localTeacher of parsed) {
+        if (LEGACY_PREFILLED_TEACHER_IDS.has(localTeacher.id)) continue;
+        if (teacher && localTeacher.email.toLowerCase() === teacher.email.toLowerCase()) continue;
+        await syncTeacherToCloud(localTeacher);
       }
+    }
+  } catch {
+    // Non-blocking background sync
+  }
+
+  return primaryResult;
+}
+
+export async function fetchRegisteredTeachers(): Promise<TeacherAccount[]> {
+  const teachers: TeacherAccount[] = [];
+
+  // 1. Fetch from Supabase cloud (dedicated table + automatic fallbacks)
+  try {
+    const cloudTeachers = await fetchCloudTeachersOnly();
+    for (const t of cloudTeachers) {
+      mergeTeacherIntoList(teachers, t);
+    }
+  } catch (err) {
+    console.warn('Error fetching cloud teachers:', err);
+  }
+
+  // 2. Merge from localStorage cache (filtering out any legacy prefilled teachers)
+  try {
+    const local = localStorage.getItem('depedqc_registered_teachers');
+    if (local) {
+      const parsed: TeacherAccount[] = JSON.parse(local);
+      const filtered = parsed.filter((t) => !LEGACY_PREFILLED_TEACHER_IDS.has(t.id));
       for (const t of filtered) {
-        if (!teachers.some(existing => existing.email.toLowerCase() === t.email.toLowerCase())) {
-          teachers.push(t);
-        }
+        mergeTeacherIntoList(teachers, t);
       }
     }
   } catch (e) {
     console.warn('Error reading local teachers:', e);
   }
 
-  // 2. Fetch from Supabase teachers table if table exists
+  // Sort alphabetically by teacher full name for clean dropdown display
+  teachers.sort((a, b) => a.fullName.localeCompare(b.fullName));
+
+  // Refresh localStorage cache with merged list
   try {
-    const { data, error } = await supabase.from('teachers').select('*');
-    if (!error && data && data.length > 0) {
-      for (const row of data) {
-        if (LEGACY_PREFILLED_TEACHER_IDS.has(row.id)) continue;
-        const teacherObj: TeacherAccount = {
-          id: row.id || `teacher_${Date.now()}`,
-          fullName: row.full_name || row.name || 'DepEd QC Teacher',
-          email: row.email || '',
-          department: row.department || 'ICT / CSS',
-          employeeId: row.employee_id || '',
-          password: row.password || 'password123',
-          createdAt: row.created_at || new Date().toISOString()
-        };
-        if (teacherObj.email && !teachers.some(t => t.email.toLowerCase() === teacherObj.email.toLowerCase())) {
-          teachers.push(teacherObj);
-        }
-      }
-    }
-  } catch (err) {
-    // Graceful fallback if table does not exist
+    localStorage.setItem('depedqc_registered_teachers', JSON.stringify(teachers));
+  } catch {
+    // Ignore storage quota errors
   }
 
   return teachers;
@@ -70,12 +379,18 @@ export async function registerTeacherAccount(teacherData: {
   department?: string;
   employeeId?: string;
   password?: string;
-}): Promise<{ success: boolean; teacher?: TeacherAccount; error?: string }> {
+}): Promise<{
+  success: boolean;
+  teacher?: TeacherAccount;
+  error?: string;
+  syncedToCloud?: boolean;
+  syncWarning?: string;
+}> {
   const email = teacherData.email.trim().toLowerCase();
   if (!email.includes('@')) {
     return { success: false, error: 'Please enter a valid email address.' };
   }
-  
+
   // Validate DepEd QC or DepEd domain
   const isDepedQC = email.endsWith('@depedqc.ph') || email.includes('depedqc') || email.includes('deped');
   if (!isDepedQC) {
@@ -86,7 +401,7 @@ export async function registerTeacherAccount(teacherData: {
   }
 
   const existingTeachers = await fetchRegisteredTeachers();
-  if (existingTeachers.some(t => t.email.toLowerCase() === email)) {
+  if (existingTeachers.some((t) => t.email.toLowerCase() === email)) {
     return {
       success: false,
       error: 'An account with this DepEd QC email address already exists. Please use the Sign In option.'
@@ -111,49 +426,37 @@ export async function registerTeacherAccount(teacherData: {
     console.warn('Failed to save teacher to local storage:', e);
   }
 
-  // Attempt save to Supabase
-  try {
-    await supabase.from('teachers').insert([{
-      id: newTeacher.id,
-      full_name: newTeacher.fullName,
-      email: newTeacher.email,
-      department: newTeacher.department,
-      employee_id: newTeacher.employeeId,
-      password: newTeacher.password,
-      created_at: newTeacher.createdAt
-    }]);
-  } catch (err) {
-    console.warn('Supabase teacher insert attempt:', err);
-  }
+  // Sync to Supabase cloud (dedicated table with automatic fallback)
+  const cloudSync = await syncTeacherToCloud(newTeacher);
 
-  return { success: true, teacher: newTeacher };
+  return {
+    success: true,
+    teacher: newTeacher,
+    syncedToCloud: cloudSync.synced,
+    syncWarning: cloudSync.synced
+      ? undefined
+      : 'Saved on this device, but cloud sync did not complete. Students can still type your name manually or refresh once Supabase SQL setup is run.'
+  };
+}
+
+function mergeStudentIntoList(list: StudentAccount[], candidate: StudentAccount): void {
+  if (!candidate.lrn) return;
+  const normalizedLrn = candidate.lrn.trim().toLowerCase();
+  if (!list.some((s) => s.lrn.trim().toLowerCase() === normalizedLrn)) {
+    list.push(candidate);
+  }
 }
 
 export async function fetchRegisteredStudents(): Promise<StudentAccount[]> {
-  let students: StudentAccount[] = [];
+  const students: StudentAccount[] = [];
 
-  // 1. Read from localStorage cache
-  try {
-    const local = localStorage.getItem('depedqc_registered_students');
-    if (local) {
-      const parsed: StudentAccount[] = JSON.parse(local);
-      for (const s of parsed) {
-        if (s.lrn && !students.some(existing => existing.lrn.toLowerCase() === s.lrn.toLowerCase())) {
-          students.push(s);
-        }
-      }
-    }
-  } catch (e) {
-    console.warn('Error reading local students:', e);
-  }
-
-  // 2. Fetch from Supabase student_accounts table if table exists
+  // 1. Fetch from Supabase dedicated `student_accounts` table
   try {
     const { data, error } = await supabase.from('student_accounts').select('*');
     if (!error && data && data.length > 0) {
       for (const row of data) {
-        const studentObj: StudentAccount = {
-          id: row.id || `student_${Date.now()}`,
+        mergeStudentIntoList(students, {
+          id: String(row.id || `student_${Date.now()}`),
           lrn: row.lrn || row.student_id || '',
           firstName: row.first_name || '',
           middleInitial: row.middle_initial || '',
@@ -165,14 +468,56 @@ export async function fetchRegisteredStudents(): Promise<StudentAccount[]> {
           teacherEmail: row.teacher_email || '',
           password: row.password || '',
           createdAt: row.created_at || new Date().toISOString()
-        };
-        if (studentObj.lrn && !students.some(s => s.lrn.toLowerCase() === studentObj.lrn.toLowerCase())) {
-          students.push(studentObj);
+        });
+      }
+    }
+  } catch {
+    // Graceful fallback if table does not exist
+  }
+
+  // 2. Fetch from automatic cloud registry fallback in `student_scores`
+  try {
+    const { data, error } = await supabase
+      .from('student_scores')
+      .select('*')
+      .eq('task_title', STUDENT_REGISTRY_MARKER);
+
+    if (!error && data && data.length > 0) {
+      for (const row of data) {
+        const embedded = row.details?.student;
+        if (embedded && embedded.lrn) {
+          mergeStudentIntoList(students, {
+            id: String(embedded.id || row.id || `student_${embedded.lrn}`),
+            lrn: embedded.lrn,
+            firstName: embedded.firstName || '',
+            middleInitial: embedded.middleInitial || '',
+            lastName: embedded.lastName || '',
+            name: embedded.name || row.student_name || 'Student',
+            section: embedded.section || row.section || '',
+            teacherId: embedded.teacherId || '',
+            teacherName: embedded.teacherName || row.teacher_name || '',
+            teacherEmail: embedded.teacherEmail || row.teacher_email || '',
+            password: embedded.password || '',
+            createdAt: embedded.createdAt || row.created_at || new Date().toISOString()
+          });
         }
       }
     }
-  } catch (err) {
-    // Graceful fallback if table does not exist
+  } catch {
+    // Graceful fallback
+  }
+
+  // 3. Merge from localStorage cache
+  try {
+    const local = localStorage.getItem('depedqc_registered_students');
+    if (local) {
+      const parsed: StudentAccount[] = JSON.parse(local);
+      for (const s of parsed) {
+        mergeStudentIntoList(students, s);
+      }
+    }
+  } catch (e) {
+    console.warn('Error reading local students:', e);
   }
 
   return students;
@@ -198,7 +543,7 @@ export async function registerStudentAccount(studentData: {
   }
 
   const existingStudents = await fetchRegisteredStudents();
-  if (existingStudents.some(s => s.lrn.toLowerCase() === lrn.toLowerCase())) {
+  if (existingStudents.some((s) => s.lrn.toLowerCase() === lrn.toLowerCase())) {
     return {
       success: false,
       error: 'A student account with this LRN Number is already registered. Please use the Sign In option.'
@@ -235,9 +580,10 @@ export async function registerStudentAccount(studentData: {
     console.warn('Failed to save student to local storage:', e);
   }
 
-  // Attempt save to Supabase
-  try {
-    await supabase.from('student_accounts').insert([{
+  // Attempt save to dedicated `student_accounts` table first
+  const directInsert = await trySmartInsert(
+    'student_accounts',
+    {
       id: newStudent.id,
       lrn: newStudent.lrn,
       first_name: newStudent.firstName,
@@ -250,9 +596,37 @@ export async function registerStudentAccount(studentData: {
       teacher_email: newStudent.teacherEmail,
       password: newStudent.password,
       created_at: newStudent.createdAt
-    }]);
-  } catch (err) {
-    // Graceful fallback
+    },
+    newStudent.name
+  );
+
+  // Automatic fallback to `student_scores` registry so student accounts also work across devices without extra SQL
+  if (!directInsert.success) {
+    await trySmartInsert(
+      'student_scores',
+      {
+        student_name: newStudent.name,
+        full_name: newStudent.name,
+        name: newStudent.name,
+        student_id: newStudent.lrn,
+        teacher_name: newStudent.teacherName,
+        teacher_email: newStudent.teacherEmail,
+        section: newStudent.section || 'General',
+        os_type: REGISTRY_OS_TYPE,
+        task_title: STUDENT_REGISTRY_MARKER,
+        total_earned: 0,
+        total_max: 0,
+        percentage: 0,
+        grade: 'STUDENT',
+        passed: true,
+        completion_time_seconds: 0,
+        details: {
+          registryType: 'student',
+          student: newStudent
+        }
+      },
+      newStudent.name
+    );
   }
 
   return { success: true, student: newStudent };
@@ -271,7 +645,7 @@ export async function loginStudentAccount(
   }
 
   const students = await fetchRegisteredStudents();
-  const found = students.find(s => s.lrn.toLowerCase() === cleanLrn.toLowerCase());
+  const found = students.find((s) => s.lrn.toLowerCase() === cleanLrn.toLowerCase());
   if (!found) {
     return {
       success: false,
@@ -293,7 +667,53 @@ export const SQL_SETUP_SCRIPT = `-- ============================================
 -- RUN THIS IN YOUR SUPABASE DASHBOARD -> SQL EDITOR TO FIX DATA INSERTION
 -- =========================================================================
 
--- 1. Create or update student_scores table
+-- 1. Create or update teachers table (cross-device teacher list for students)
+CREATE TABLE IF NOT EXISTS public.teachers (
+  id TEXT PRIMARY KEY,
+  full_name TEXT NOT NULL,
+  email TEXT UNIQUE NOT NULL,
+  department TEXT DEFAULT 'Computer Systems Servicing / ICT',
+  employee_id TEXT DEFAULT '',
+  password TEXT DEFAULT 'password123',
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+ALTER TABLE public.teachers ADD COLUMN IF NOT EXISTS full_name TEXT DEFAULT 'DepEd QC Teacher';
+ALTER TABLE public.teachers ADD COLUMN IF NOT EXISTS email TEXT;
+ALTER TABLE public.teachers ADD COLUMN IF NOT EXISTS department TEXT DEFAULT 'Computer Systems Servicing / ICT';
+ALTER TABLE public.teachers ADD COLUMN IF NOT EXISTS employee_id TEXT DEFAULT '';
+ALTER TABLE public.teachers ADD COLUMN IF NOT EXISTS password TEXT DEFAULT 'password123';
+ALTER TABLE public.teachers ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW();
+
+-- 2. Create or update student_accounts table (cross-device student login)
+CREATE TABLE IF NOT EXISTS public.student_accounts (
+  id TEXT PRIMARY KEY,
+  lrn TEXT UNIQUE NOT NULL,
+  first_name TEXT DEFAULT '',
+  middle_initial TEXT DEFAULT '',
+  last_name TEXT DEFAULT '',
+  name TEXT NOT NULL,
+  section TEXT DEFAULT '',
+  teacher_id TEXT DEFAULT '',
+  teacher_name TEXT DEFAULT '',
+  teacher_email TEXT DEFAULT '',
+  password TEXT NOT NULL,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+ALTER TABLE public.student_accounts ADD COLUMN IF NOT EXISTS lrn TEXT;
+ALTER TABLE public.student_accounts ADD COLUMN IF NOT EXISTS first_name TEXT DEFAULT '';
+ALTER TABLE public.student_accounts ADD COLUMN IF NOT EXISTS middle_initial TEXT DEFAULT '';
+ALTER TABLE public.student_accounts ADD COLUMN IF NOT EXISTS last_name TEXT DEFAULT '';
+ALTER TABLE public.student_accounts ADD COLUMN IF NOT EXISTS name TEXT DEFAULT 'Student';
+ALTER TABLE public.student_accounts ADD COLUMN IF NOT EXISTS section TEXT DEFAULT '';
+ALTER TABLE public.student_accounts ADD COLUMN IF NOT EXISTS teacher_id TEXT DEFAULT '';
+ALTER TABLE public.student_accounts ADD COLUMN IF NOT EXISTS teacher_name TEXT DEFAULT '';
+ALTER TABLE public.student_accounts ADD COLUMN IF NOT EXISTS teacher_email TEXT DEFAULT '';
+ALTER TABLE public.student_accounts ADD COLUMN IF NOT EXISTS password TEXT DEFAULT '';
+ALTER TABLE public.student_accounts ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW();
+
+-- 3. Create or update student_scores table
 CREATE TABLE IF NOT EXISTS public.student_scores (
   id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
   student_name TEXT,
@@ -332,7 +752,7 @@ ALTER TABLE public.student_scores ALTER COLUMN student_name DROP NOT NULL;
 ALTER TABLE public.student_scores ALTER COLUMN full_name DROP NOT NULL;
 ALTER TABLE public.student_scores ALTER COLUMN section DROP NOT NULL;
 
--- 2. Create or update evaluations table
+-- 4. Create or update evaluations table
 CREATE TABLE IF NOT EXISTS public.evaluations (
   id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
   student_name TEXT,
@@ -355,7 +775,7 @@ ALTER TABLE public.evaluations ADD COLUMN IF NOT EXISTS score INT DEFAULT 0;
 ALTER TABLE public.evaluations ADD COLUMN IF NOT EXISTS grade TEXT DEFAULT 'N/A';
 ALTER TABLE public.evaluations ADD COLUMN IF NOT EXISTS passed BOOLEAN DEFAULT false;
 
--- 3. Create or update students table
+-- 5. Create or update students table
 CREATE TABLE IF NOT EXISTS public.students (
   id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
   name TEXT,
@@ -376,12 +796,16 @@ ALTER TABLE public.students ADD COLUMN IF NOT EXISTS grade TEXT DEFAULT 'N/A';
 ALTER TABLE public.students ALTER COLUMN full_name DROP NOT NULL;
 ALTER TABLE public.students ALTER COLUMN name DROP NOT NULL;
 
--- 4. CRITICAL: Disable Row Level Security (RLS) on all tables so anonymous submissions work
+-- 6. CRITICAL: Disable Row Level Security (RLS) on all tables so anonymous submissions work
+ALTER TABLE public.teachers DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.student_accounts DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.student_scores DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.evaluations DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.students DISABLE ROW LEVEL SECURITY;
 
--- 5. Grant permissions to anonymous users
+-- 7. Grant permissions to anonymous users
+GRANT ALL ON TABLE public.teachers TO anon, authenticated, postgres, service_role;
+GRANT ALL ON TABLE public.student_accounts TO anon, authenticated, postgres, service_role;
 GRANT ALL ON TABLE public.student_scores TO anon, authenticated, postgres, service_role;
 GRANT ALL ON TABLE public.evaluations TO anon, authenticated, postgres, service_role;
 GRANT ALL ON TABLE public.students TO anon, authenticated, postgres, service_role;
@@ -392,10 +816,10 @@ export async function saveStudentScoreToSupabase(result: EvaluationResult): Prom
   try {
     const existingStr = localStorage.getItem('os_simulator_student_logs');
     const existingLogs: EvaluationResult[] = existingStr ? JSON.parse(existingStr) : [];
-    
+
     // Check for existing record with same student and timestamp window
     const isAlreadySaved = existingLogs.some(
-      l => l.student.name === result.student.name && l.timestamp === result.timestamp
+      (l) => l.student.name === result.student.name && l.timestamp === result.timestamp
     );
 
     if (!isAlreadySaved) {
@@ -406,68 +830,15 @@ export async function saveStudentScoreToSupabase(result: EvaluationResult): Prom
     console.warn('Failed to save to local cache:', localStorageErr);
   }
 
-  // Helper function to dynamically strip missing columns and retry
   let successCount = 0;
   let lastErrorMsg = '';
-
-  const trySmartInsert = async (tableName: string, payload: Record<string, any>): Promise<boolean> => {
-    let currentPayload = { ...payload };
-
-    for (let attempt = 0; attempt < 8; attempt++) {
-      console.log(`Attempting insert into ${tableName} (attempt ${attempt + 1}):`, currentPayload);
-      const { error } = await supabase.from(tableName).insert([currentPayload]);
-
-      if (!error) {
-        console.log(`Successfully inserted into ${tableName}`);
-        return true;
-      }
-
-      console.warn(`Insert error in ${tableName}:`, error.message);
-      lastErrorMsg = error.message;
-
-      // Extract missing column name if schema cache missing error or relation does not exist error
-      const missingMatch = 
-        error.message.match(/Could not find the '([^']+)' column/i) ||
-        error.message.match(/column ["']([^"']+)["'] of relation ["'][^"']+["'] does not exist/i);
-
-      if (missingMatch && missingMatch[1] && currentPayload[missingMatch[1]] !== undefined) {
-        const missingCol = missingMatch[1];
-        console.warn(`Stripping missing column '${missingCol}' and retrying insert into ${tableName}...`);
-        delete currentPayload[missingCol];
-        if (Object.keys(currentPayload).length === 0) break;
-        continue;
-      }
-
-      // Handle NOT NULL constraint errors automatically
-      // e.g. "null value in column "full_name" of relation "students" violates not-null constraint"
-      const nullMatch = error.message.match(/null value in column ["']([^"']+)["']/i);
-      if (nullMatch && nullMatch[1]) {
-        const nullCol = nullMatch[1];
-        console.warn(`Providing fallback default for NOT NULL column '${nullCol}' and retrying insert into ${tableName}...`);
-        
-        let fallbackVal: any = result.student.name || 'Anonymous Student';
-        if (nullCol.includes('time') || nullCol.includes('score') || nullCol.includes('percent') || nullCol.includes('total') || nullCol.includes('count')) {
-          fallbackVal = 0;
-        } else if (nullCol.includes('pass') || nullCol.includes('is_')) {
-          fallbackVal = false;
-        }
-
-        currentPayload[nullCol] = fallbackVal;
-        continue;
-      }
-
-      // Not a missing column or null constraint error (e.g., RLS error), stop retry for this table
-      break;
-    }
-
-    return false;
-  };
+  const fallbackName = result.student.name || 'Anonymous Student';
 
   // A. Try `student_scores` table
   const studentScoresPayload = {
-    student_name: result.student.name || 'Anonymous Student',
-    full_name: result.student.name || 'Anonymous Student',
-    name: result.student.name || 'Anonymous Student',
+    student_name: fallbackName,
+    full_name: fallbackName,
+    name: fallbackName,
     student_id: result.student.studentId || '',
     first_name: result.student.firstName || '',
     middle_initial: result.student.middleInitial || '',
@@ -489,15 +860,18 @@ export async function saveStudentScoreToSupabase(result: EvaluationResult): Prom
     }
   };
 
-  if (await trySmartInsert('student_scores', studentScoresPayload)) {
+  const scoresInsert = await trySmartInsert('student_scores', studentScoresPayload, fallbackName);
+  if (scoresInsert.success) {
     successCount++;
+  } else if (scoresInsert.error) {
+    lastErrorMsg = scoresInsert.error;
   }
 
   // B. Try `evaluations` table
   const evalPayload = {
-    student_name: result.student.name || 'Anonymous Student',
-    full_name: result.student.name || 'Anonymous Student',
-    name: result.student.name || 'Anonymous Student',
+    student_name: fallbackName,
+    full_name: fallbackName,
+    name: fallbackName,
     section: result.student.section || 'General',
     os_type: (result.selectedOS || 'win10').toUpperCase(),
     task_title: result.task?.title || 'OS Installation Task',
@@ -506,30 +880,36 @@ export async function saveStudentScoreToSupabase(result: EvaluationResult): Prom
     passed: Boolean(result.passed)
   };
 
-  if (await trySmartInsert('evaluations', evalPayload)) {
+  const evalInsert = await trySmartInsert('evaluations', evalPayload, fallbackName);
+  if (evalInsert.success) {
     successCount++;
+  } else if (evalInsert.error) {
+    lastErrorMsg = evalInsert.error;
   }
 
   // C. Try `students` table
   const studentPayload = {
-    name: result.student.name || 'Anonymous Student',
-    full_name: result.student.name || 'Anonymous Student',
-    student_name: result.student.name || 'Anonymous Student',
+    name: fallbackName,
+    full_name: fallbackName,
+    student_name: fallbackName,
     section: result.student.section || 'General',
     score: Number(result.percentage || 0),
     grade: String(result.grade || 'N/A')
   };
 
-  if (await trySmartInsert('students', studentPayload)) {
+  const studentInsert = await trySmartInsert('students', studentPayload, fallbackName);
+  if (studentInsert.success) {
     successCount++;
+  } else if (studentInsert.error) {
+    lastErrorMsg = studentInsert.error;
   }
 
   if (successCount > 0) {
     return { success: true };
   } else {
-    return { 
-      success: false, 
-      error: lastErrorMsg || 'Row Level Security (RLS) is blocking inserts. Disable RLS in Supabase SQL Editor.' 
+    return {
+      success: false,
+      error: lastErrorMsg || 'Row Level Security (RLS) is blocking inserts. Disable RLS in Supabase SQL Editor.'
     };
   }
 }
@@ -537,7 +917,7 @@ export async function saveStudentScoreToSupabase(result: EvaluationResult): Prom
 export async function fetchStudentScoresFromSupabase(): Promise<EvaluationResult[]> {
   let dbResults: EvaluationResult[] = [];
 
-  // 1. Attempt fetch from Supabase table student_scores
+  // 1. Attempt fetch from Supabase table student_scores (excluding system registry rows)
   try {
     const { data, error } = await supabase
       .from('student_scores')
@@ -545,39 +925,41 @@ export async function fetchStudentScoresFromSupabase(): Promise<EvaluationResult
       .order('created_at', { ascending: false });
 
     if (!error && data && data.length > 0) {
-      dbResults = data.map((row) => {
-        const studentDetail = row.details?.student || {};
-        return {
-          student: {
-            name: row.student_name || row.full_name || row.name || studentDetail.name || 'Anonymous Student',
-            section: row.section || studentDetail.section || 'General',
-            studentId: row.student_id || studentDetail.studentId || '',
-            firstName: row.first_name || studentDetail.firstName || '',
-            middleInitial: row.middle_initial || studentDetail.middleInitial || '',
-            lastName: row.last_name || studentDetail.lastName || '',
-            teacherName: row.teacher_name || studentDetail.teacherName || '',
-            teacherEmail: row.teacher_email || studentDetail.teacherEmail || ''
-          },
-          task: {
-            id: 'task_db',
-            title: row.task_title || 'OS Installation Task',
-            os: (row.os_type || 'win10').toLowerCase() as any,
-            diskSizeGB: 250,
-            biosReq: { bootOrder: 'usb_first', bootMode: 'legacy', sataMode: 'ahci', secureBoot: false, tpmEnabled: false },
-            partitionReq: { primarySizeGB: 100, primaryToleranceGB: 5, secondPartitionRequired: false, formatTargetPartition: true, targetPartitionIndex: 1 },
-            description: row.task_title || 'OS Installation Task'
-          },
-          selectedOS: (row.os_type || 'win10').toLowerCase() as any,
-          scoreDetails: Array.isArray(row.details) ? row.details : (row.details?.scoreDetails || []),
-          totalEarned: row.total_earned || 0,
-          totalMax: row.total_max || 100,
-          percentage: row.percentage || 0,
-          grade: row.grade || 'N/A',
-          passed: Boolean(row.passed),
-          completionTimeSeconds: row.completion_time_seconds || 60,
-          timestamp: new Date(row.created_at || Date.now()).toLocaleString()
-        };
-      });
+      dbResults = data
+        .filter((row) => !isRegistryRow(row))
+        .map((row) => {
+          const studentDetail = row.details?.student || {};
+          return {
+            student: {
+              name: row.student_name || row.full_name || row.name || studentDetail.name || 'Anonymous Student',
+              section: row.section || studentDetail.section || 'General',
+              studentId: row.student_id || studentDetail.studentId || '',
+              firstName: row.first_name || studentDetail.firstName || '',
+              middleInitial: row.middle_initial || studentDetail.middleInitial || '',
+              lastName: row.last_name || studentDetail.lastName || '',
+              teacherName: row.teacher_name || studentDetail.teacherName || '',
+              teacherEmail: row.teacher_email || studentDetail.teacherEmail || ''
+            },
+            task: {
+              id: 'task_db',
+              title: row.task_title || 'OS Installation Task',
+              os: (row.os_type || 'win10').toLowerCase() as any,
+              diskSizeGB: 250,
+              biosReq: { bootOrder: 'usb_first', bootMode: 'legacy', sataMode: 'ahci', secureBoot: false, tpmEnabled: false },
+              partitionReq: { primarySizeGB: 100, primaryToleranceGB: 5, secondPartitionRequired: false, formatTargetPartition: true, targetPartitionIndex: 1 },
+              description: row.task_title || 'OS Installation Task'
+            },
+            selectedOS: (row.os_type || 'win10').toLowerCase() as any,
+            scoreDetails: Array.isArray(row.details) ? row.details : (row.details?.scoreDetails || []),
+            totalEarned: row.total_earned || 0,
+            totalMax: row.total_max || 100,
+            percentage: row.percentage || 0,
+            grade: row.grade || 'N/A',
+            passed: Boolean(row.passed),
+            completionTimeSeconds: row.completion_time_seconds || 60,
+            timestamp: new Date(row.created_at || Date.now()).toLocaleString()
+          };
+        });
     } else if (error) {
       console.warn('Supabase fetch student_scores error:', error.message);
     }
@@ -594,27 +976,29 @@ export async function fetchStudentScoresFromSupabase(): Promise<EvaluationResult
         .order('created_at', { ascending: false });
 
       if (!error && data && data.length > 0) {
-        dbResults = data.map((row) => ({
-          student: { name: row.student_name || row.full_name || row.name || 'Anonymous Student', section: row.section || 'General' },
-          task: {
-            id: 'task_eval',
-            title: row.task_title || 'OS Installation Task',
-            os: (row.os_type || 'win10').toLowerCase() as any,
-            diskSizeGB: 250,
-            biosReq: { bootOrder: 'usb_first', bootMode: 'legacy', sataMode: 'ahci', secureBoot: false, tpmEnabled: false },
-            partitionReq: { primarySizeGB: 100, primaryToleranceGB: 5, secondPartitionRequired: false, formatTargetPartition: true, targetPartitionIndex: 1 },
-            description: row.task_title || 'OS Installation Task'
-          },
-          selectedOS: (row.os_type || 'win10').toLowerCase() as any,
-          scoreDetails: [],
-          totalEarned: row.score || 0,
-          totalMax: 100,
-          percentage: row.score || 0,
-          grade: row.grade || 'N/A',
-          passed: Boolean(row.passed),
-          completionTimeSeconds: 60,
-          timestamp: new Date(row.created_at || Date.now()).toLocaleString()
-        }));
+        dbResults = data
+          .filter((row) => !isRegistryRow(row))
+          .map((row) => ({
+            student: { name: row.student_name || row.full_name || row.name || 'Anonymous Student', section: row.section || 'General' },
+            task: {
+              id: 'task_eval',
+              title: row.task_title || 'OS Installation Task',
+              os: (row.os_type || 'win10').toLowerCase() as any,
+              diskSizeGB: 250,
+              biosReq: { bootOrder: 'usb_first', bootMode: 'legacy', sataMode: 'ahci', secureBoot: false, tpmEnabled: false },
+              partitionReq: { primarySizeGB: 100, primaryToleranceGB: 5, secondPartitionRequired: false, formatTargetPartition: true, targetPartitionIndex: 1 },
+              description: row.task_title || 'OS Installation Task'
+            },
+            selectedOS: (row.os_type || 'win10').toLowerCase() as any,
+            scoreDetails: [],
+            totalEarned: row.score || 0,
+            totalMax: 100,
+            percentage: row.score || 0,
+            grade: row.grade || 'N/A',
+            passed: Boolean(row.passed),
+            completionTimeSeconds: 60,
+            timestamp: new Date(row.created_at || Date.now()).toLocaleString()
+          }));
       }
     } catch (err) {
       console.warn('Failed to fetch evaluations:', err);
@@ -630,39 +1014,41 @@ export async function fetchStudentScoresFromSupabase(): Promise<EvaluationResult
         .order('created_at', { ascending: false });
 
       if (!error && data && data.length > 0) {
-        dbResults = data.map((row) => ({
-          student: { name: row.student_name || row.full_name || row.name || 'Anonymous Student', section: row.section || 'General' },
-          task: {
-            id: 'task_students',
-            title: 'OS Installation Task',
-            os: 'win10' as any,
-            diskSizeGB: 250,
-            biosReq: { bootOrder: 'usb_first', bootMode: 'legacy', sataMode: 'ahci', secureBoot: false, tpmEnabled: false },
-            partitionReq: { primarySizeGB: 100, primaryToleranceGB: 5, secondPartitionRequired: false, formatTargetPartition: true, targetPartitionIndex: 1 },
-            description: 'OS Installation Task'
-          },
-          selectedOS: 'win10' as any,
-          scoreDetails: [],
-          totalEarned: row.score || 0,
-          totalMax: 100,
-          percentage: row.score || 0,
-          grade: row.grade || 'N/A',
-          passed: (row.score || 0) >= 75,
-          completionTimeSeconds: 60,
-          timestamp: new Date(row.created_at || Date.now()).toLocaleString()
-        }));
+        dbResults = data
+          .filter((row) => !isRegistryRow(row))
+          .map((row) => ({
+            student: { name: row.student_name || row.full_name || row.name || 'Anonymous Student', section: row.section || 'General' },
+            task: {
+              id: 'task_students',
+              title: 'OS Installation Task',
+              os: 'win10' as any,
+              diskSizeGB: 250,
+              biosReq: { bootOrder: 'usb_first', bootMode: 'legacy', sataMode: 'ahci', secureBoot: false, tpmEnabled: false },
+              partitionReq: { primarySizeGB: 100, primaryToleranceGB: 5, secondPartitionRequired: false, formatTargetPartition: true, targetPartitionIndex: 1 },
+              description: 'OS Installation Task'
+            },
+            selectedOS: 'win10' as any,
+            scoreDetails: [],
+            totalEarned: row.score || 0,
+            totalMax: 100,
+            percentage: row.score || 0,
+            grade: row.grade || 'N/A',
+            passed: (row.score || 0) >= 75,
+            completionTimeSeconds: 60,
+            timestamp: new Date(row.created_at || Date.now()).toLocaleString()
+          }));
       }
     } catch (err) {
       console.warn('Failed to fetch students:', err);
     }
   }
 
-  // 3. Fetch local storage backup and merge
+  // 4. Fetch local storage backup and merge
   let localResults: EvaluationResult[] = [];
   try {
     const stored = localStorage.getItem('os_simulator_student_logs');
     if (stored) {
-      localResults = JSON.parse(stored);
+      localResults = (JSON.parse(stored) as EvaluationResult[]).filter((item) => !isRegistryRow(item));
     }
   } catch (e) {
     console.warn('Failed to read local storage logs:', e);
@@ -672,7 +1058,7 @@ export async function fetchStudentScoresFromSupabase(): Promise<EvaluationResult
   const combined = [...dbResults];
   for (const localItem of localResults) {
     const exists = combined.some(
-      dbItem => dbItem.student.name === localItem.student.name && dbItem.timestamp === localItem.timestamp
+      (dbItem) => dbItem.student.name === localItem.student.name && dbItem.timestamp === localItem.timestamp
     );
     if (!exists) {
       combined.push(localItem);
