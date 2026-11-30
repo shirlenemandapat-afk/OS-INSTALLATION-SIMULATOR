@@ -1,6 +1,11 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { TeacherAccount, EvaluationResult } from '../types';
-import { fetchStudentScoresFromSupabase, ensureTeacherSyncedToCloud } from '../lib/supabase';
+import {
+  fetchStudentScoresFromSupabase,
+  ensureTeacherSyncedToCloud,
+  buildTeacherInviteUrl,
+  SQL_SETUP_SCRIPT
+} from '../lib/supabase';
 import {
   Briefcase,
   Users,
@@ -29,7 +34,10 @@ import {
   FolderArchive,
   Trash2,
   RotateCcw,
-  AlertTriangle
+  AlertTriangle,
+  Link2,
+  Copy,
+  Database
 } from 'lucide-react';
 
 interface TeacherDashboardProps {
@@ -54,10 +62,30 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const [selectedStudentDetail, setSelectedStudentDetail] = useState<EvaluationResult | null>(null);
   const [recordToDelete, setRecordToDelete] = useState<EvaluationResult | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [cloudSyncState, setCloudSyncState] = useState<{
+    status: 'checking' | 'synced' | 'error';
+    error?: string;
+  }>({ status: 'checking' });
+  const [copiedInviteLink, setCopiedInviteLink] = useState(false);
+  const [copiedSql, setCopiedSql] = useState(false);
+  const [showSqlBox, setShowSqlBox] = useState(false);
+
+  const syncTeacherProfile = async () => {
+    setCloudSyncState({ status: 'checking' });
+    const res = await ensureTeacherSyncedToCloud(teacher);
+    if (res.synced) {
+      setCloudSyncState({ status: 'synced' });
+    } else {
+      setCloudSyncState({
+        status: 'error',
+        error: res.error || 'Supabase blocked teacher sync.'
+      });
+    }
+  };
 
   useEffect(() => {
     loadData();
-    ensureTeacherSyncedToCloud(teacher).catch(() => {});
+    syncTeacherProfile();
   }, [teacher]);
 
   const loadData = async () => {
@@ -103,7 +131,49 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     setToastMessage(msg);
     setTimeout(() => {
       setToastMessage(null);
-    }, 4000);
+    }, 4500);
+  };
+
+  const copyTextToClipboard = async (text: string): Promise<boolean> => {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      try {
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand('copy');
+        document.body.removeChild(textarea);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  };
+
+  const handleCopyStudentInviteLink = async () => {
+    const inviteUrl = buildTeacherInviteUrl(teacher);
+    const copied = await copyTextToClipboard(inviteUrl);
+    if (copied) {
+      setCopiedInviteLink(true);
+      setTimeout(() => setCopiedInviteLink(false), 3000);
+      showToast('Student invite link copied! Students who open this link will automatically see your name.');
+    } else {
+      showToast(`Share this link with students: ${inviteUrl}`);
+    }
+  };
+
+  const handleCopySqlScript = async () => {
+    const copied = await copyTextToClipboard(SQL_SETUP_SCRIPT);
+    if (copied) {
+      setCopiedSql(true);
+      setTimeout(() => setCopiedSql(false), 3000);
+      showToast('Supabase SQL setup script copied! Paste and Run it in Supabase Dashboard -> SQL Editor.');
+    }
   };
 
   const handleToggleArchive = (record: EvaluationResult, e?: React.MouseEvent) => {
@@ -448,7 +518,16 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         </div>
 
         {/* Action Controls */}
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={handleCopyStudentInviteLink}
+            className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold rounded-xl shadow-md flex items-center gap-1.5 transition-all cursor-pointer"
+            title="Copy a direct link for your students that automatically displays and selects your teacher name"
+          >
+            {copiedInviteLink ? <Check className="w-4 h-4 text-emerald-300" /> : <Link2 className="w-4 h-4" />}
+            <span>{copiedInviteLink ? 'Student Link Copied!' : 'Copy Student Link'}</span>
+          </button>
+
           <button
             onClick={onLaunchSimulator}
             className="px-3.5 py-2 bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold rounded-xl shadow-md flex items-center gap-1.5 transition-all cursor-pointer"
@@ -481,6 +560,76 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
       {/* Main Content Area */}
       <main className="max-w-7xl mx-auto w-full px-4 sm:px-8 py-6 flex-1 space-y-6">
+        {/* Actionable Cloud Sync Warning (shown only when Supabase blocks teacher sync) */}
+        {cloudSyncState.status === 'error' && (
+          <div className="p-4 sm:p-5 bg-amber-950/50 border border-amber-600/60 rounded-2xl space-y-3 shadow-lg">
+            <div className="flex flex-col md:flex-row md:items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <h2 className="text-sm font-bold text-amber-200">
+                    Your teacher name is not yet visible on the plain link (Supabase blocked sync)
+                  </h2>
+                  <p className="text-xs text-amber-100/80 leading-relaxed">
+                    Use <strong>Copy Student Link</strong> to send students a direct link where your name appears immediately, or run the <strong>Supabase SQL Setup</strong> once in your Supabase SQL Editor so the plain link also lists all teachers automatically.
+                  </p>
+                  {cloudSyncState.error && (
+                    <p className="text-[11px] font-mono text-amber-300/90 bg-slate-950/70 border border-amber-800/50 rounded-lg px-2.5 py-1.5 break-all">
+                      Supabase response: {cloudSyncState.error}
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleCopyStudentInviteLink}
+                  className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold rounded-xl flex items-center gap-1.5 cursor-pointer"
+                >
+                  {copiedInviteLink ? <Check className="w-3.5 h-3.5 text-emerald-300" /> : <Link2 className="w-3.5 h-3.5" />}
+                  <span>{copiedInviteLink ? 'Copied!' : 'Copy Student Link'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCopySqlScript}
+                  className="px-3 py-2 bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold rounded-xl flex items-center gap-1.5 cursor-pointer"
+                >
+                  {copiedSql ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedSql ? 'SQL Copied!' : 'Copy SQL Fix'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowSqlBox((prev) => !prev)}
+                  className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold rounded-xl border border-slate-700 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Database className="w-3.5 h-3.5 text-sky-400" />
+                  <span>{showSqlBox ? 'Hide SQL' : 'View SQL'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={syncTeacherProfile}
+                  className="px-3 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Retry Sync</span>
+                </button>
+              </div>
+            </div>
+
+            {showSqlBox && (
+              <div className="pt-2 border-t border-amber-800/40 space-y-2">
+                <p className="text-[11px] text-amber-200">
+                  Open <strong>Supabase Dashboard &rarr; SQL Editor &rarr; New Query</strong>, paste the script below, click <strong>Run</strong>, then click <strong>Retry Sync</strong>:
+                </p>
+                <pre className="p-3 bg-slate-950 border border-slate-800 rounded-xl text-[11px] font-mono text-indigo-200 overflow-x-auto max-h-52">
+                  {SQL_SETUP_SCRIPT}
+                </pre>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Metric Summary Cards */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
           <div className="p-4 bg-slate-900 border border-slate-800 rounded-2xl shadow-sm space-y-1">

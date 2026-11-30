@@ -17,6 +17,7 @@ const LEGACY_PREFILLED_TEACHER_IDS = new Set([
 
 const TEACHER_REGISTRY_MARKER = '__SYSTEM_TEACHER_REGISTRY__';
 const STUDENT_REGISTRY_MARKER = '__SYSTEM_STUDENT_REGISTRY__';
+const TEACHER_STUDENTS_GRADE_MARKER = '__TEACHER__';
 const REGISTRY_OS_TYPE = 'REGISTRY';
 
 function isRegistryRow(row: any): boolean {
@@ -25,19 +26,96 @@ function isRegistryRow(row: any): boolean {
     row.task_title === TEACHER_REGISTRY_MARKER ||
     row.task_title === STUDENT_REGISTRY_MARKER ||
     row.os_type === REGISTRY_OS_TYPE ||
+    row.grade === TEACHER_STUDENTS_GRADE_MARKER ||
     Boolean(row.details && typeof row.details === 'object' && row.details.registryType) ||
     row.task?.title === TEACHER_REGISTRY_MARKER ||
     row.task?.title === STUDENT_REGISTRY_MARKER
   );
 }
 
+// UTF-8 safe base64url helpers for shareable teacher invite links (?t=...)
+function toBase64Url(str: string): string {
+  const bytes = new TextEncoder().encode(str);
+  let binary = '';
+  bytes.forEach((b) => {
+    binary += String.fromCharCode(b);
+  });
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function fromBase64Url(encoded: string): string {
+  const padded = encoded.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((encoded.length + 3) % 4);
+  const binary = atob(padded);
+  const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
+}
+
+export function buildTeacherInviteUrl(teacher: TeacherAccount): string {
+  const payload = {
+    i: teacher.id,
+    n: teacher.fullName,
+    e: teacher.email.trim().toLowerCase(),
+    d: teacher.department || 'Computer Systems Servicing / ICT'
+  };
+  const encoded = toBase64Url(JSON.stringify(payload));
+  if (typeof window === 'undefined') return `?t=${encoded}`;
+  const baseUrl = `${window.location.origin}${window.location.pathname}`;
+  return `${baseUrl}?t=${encoded}`;
+}
+
+export function getTeacherFromUrl(): TeacherAccount | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get('t');
+    if (token) {
+      const parsed = JSON.parse(fromBase64Url(token));
+      const fullName = String(parsed.n || parsed.fullName || '').trim();
+      const email = String(parsed.e || parsed.email || '').trim().toLowerCase();
+      if (fullName && email) {
+        return {
+          id: String(parsed.i || parsed.id || `teacher_link_${email}`),
+          fullName,
+          email,
+          department: String(parsed.d || parsed.department || 'Computer Systems Servicing / ICT'),
+          employeeId: '',
+          password: '',
+          createdAt: new Date().toISOString()
+        };
+      }
+    }
+
+    // Also support plain query params: ?teacher=Ms.+Shirlene&email=shirlene@depedqc.ph
+    const plainName = params.get('teacher')?.trim();
+    const plainEmail = params.get('email')?.trim().toLowerCase();
+    if (plainName) {
+      const safeEmail =
+        plainEmail || `${plainName.toLowerCase().replace(/[^a-z0-9]+/g, '.')}@depedqc.ph`;
+      return {
+        id: `teacher_link_${safeEmail}`,
+        fullName: plainName,
+        email: safeEmail,
+        department: params.get('dept')?.trim() || 'Computer Systems Servicing / ICT',
+        employeeId: '',
+        password: '',
+        createdAt: new Date().toISOString()
+      };
+    }
+  } catch {
+    // Ignore malformed query params
+  }
+  return null;
+}
+
 async function trySmartInsert(
   tableName: string,
   payload: Record<string, any>,
-  fallbackName = 'Anonymous'
+  fallbackName = 'Anonymous',
+  requiredColumns: string[] = []
 ): Promise<{ success: boolean; error?: string }> {
   let currentPayload = { ...payload };
   let lastErrorMsg = '';
+  const requiredSet = new Set(requiredColumns);
 
   for (let attempt = 0; attempt < 10; attempt++) {
     const { error } = await supabase.from(tableName).insert([currentPayload]);
@@ -51,7 +129,8 @@ async function trySmartInsert(
     // Handle invalid UUID / integer syntax on id column (e.g., if table id is UUID/BIGINT)
     if (
       /invalid input syntax for type (uuid|bigint|integer|int\d)/i.test(error.message) &&
-      currentPayload.id !== undefined
+      currentPayload.id !== undefined &&
+      !requiredSet.has('id')
     ) {
       delete currentPayload.id;
       if (Object.keys(currentPayload).length === 0) break;
@@ -65,6 +144,10 @@ async function trySmartInsert(
 
     if (missingMatch && missingMatch[1] && currentPayload[missingMatch[1]] !== undefined) {
       const missingCol = missingMatch[1];
+      // Never strip a required marker/identifier column — fail cleanly so caller uses next fallback
+      if (requiredSet.has(missingCol)) {
+        break;
+      }
       delete currentPayload[missingCol];
       if (Object.keys(currentPayload).length === 0) break;
       continue;
@@ -118,13 +201,16 @@ function mergeTeacherIntoList(list: TeacherAccount[], candidate: TeacherAccount)
   }
 }
 
-async function fetchCloudTeachersOnly(): Promise<TeacherAccount[]> {
+async function fetchCloudTeachersOnly(): Promise<{ teachers: TeacherAccount[]; errors: string[] }> {
   const cloudTeachers: TeacherAccount[] = [];
+  const errors: string[] = [];
 
   // Source A: Dedicated `teachers` table
   try {
     const { data, error } = await supabase.from('teachers').select('*');
-    if (!error && data && data.length > 0) {
+    if (error) {
+      errors.push(`teachers: ${error.message}`);
+    } else if (data && data.length > 0) {
       for (const row of data) {
         if (LEGACY_PREFILLED_TEACHER_IDS.has(row.id)) continue;
         const email = (row.email || '').trim().toLowerCase();
@@ -140,36 +226,58 @@ async function fetchCloudTeachersOnly(): Promise<TeacherAccount[]> {
         });
       }
     }
-  } catch {
-    // Table may not exist yet; continue to fallback sources
+  } catch (err: any) {
+    errors.push(`teachers: ${err?.message || 'network error'}`);
   }
 
-  // Source B: Automatic cloud registry fallback stored in `student_scores`
+  // Source B: Automatic cloud registry fallback stored in `student_scores` + harvest teachers from existing rows
   try {
     const { data, error } = await supabase
       .from('student_scores')
       .select('*')
-      .eq('task_title', TEACHER_REGISTRY_MARKER);
+      .order('created_at', { ascending: false })
+      .limit(500);
 
-    if (!error && data && data.length > 0) {
+    if (error) {
+      errors.push(`student_scores: ${error.message}`);
+    } else if (data && data.length > 0) {
       for (const row of data) {
-        const embedded = row.details?.teacher;
-        const email = (embedded?.email || row.teacher_email || '').trim().toLowerCase();
-        const fullName = embedded?.fullName || row.teacher_name || row.full_name || row.student_name || row.name || '';
-        if (!email && !fullName) continue;
-        mergeTeacherIntoList(cloudTeachers, {
-          id: String(embedded?.id || row.id || `teacher_${email || fullName}`),
-          fullName: fullName || 'DepEd QC Teacher',
-          email: email || `${fullName.toLowerCase().replace(/\s+/g, '.')}@depedqc.ph`,
-          department: embedded?.department || row.section || 'ICT / CSS',
-          employeeId: embedded?.employeeId || '',
-          password: embedded?.password || '',
-          createdAt: embedded?.createdAt || row.created_at || new Date().toISOString()
-        });
+        if (row.task_title === TEACHER_REGISTRY_MARKER || row.details?.registryType === 'teacher') {
+          const embedded = row.details?.teacher;
+          const email = (embedded?.email || row.teacher_email || '').trim().toLowerCase();
+          const fullName =
+            embedded?.fullName || row.teacher_name || row.full_name || row.student_name || row.name || '';
+          if (!email && !fullName) continue;
+          mergeTeacherIntoList(cloudTeachers, {
+            id: String(embedded?.id || row.id || `teacher_${email || fullName}`),
+            fullName: fullName || 'DepEd QC Teacher',
+            email: email || `${fullName.toLowerCase().replace(/\s+/g, '.')}@depedqc.ph`,
+            department: embedded?.department || row.section || 'ICT / CSS',
+            employeeId: embedded?.employeeId || '',
+            password: embedded?.password || '',
+            createdAt: embedded?.createdAt || row.created_at || new Date().toISOString()
+          });
+        } else if (!isRegistryRow(row)) {
+          // Bonus: harvest real teacher names/emails already saved on student submissions
+          const sDetail = row.details?.student || {};
+          const email = (row.teacher_email || sDetail.teacherEmail || '').trim().toLowerCase();
+          const fullName = (row.teacher_name || sDetail.teacherName || '').trim();
+          if (email && fullName && fullName !== 'Assigned Teacher') {
+            mergeTeacherIntoList(cloudTeachers, {
+              id: String(sDetail.teacherId || `teacher_${email}`),
+              fullName,
+              email,
+              department: 'Computer Systems Servicing / ICT',
+              employeeId: '',
+              password: '',
+              createdAt: row.created_at || new Date().toISOString()
+            });
+          }
+        }
       }
     }
-  } catch {
-    // Continue to next source
+  } catch (err: any) {
+    errors.push(`student_scores: ${err?.message || 'network error'}`);
   }
 
   // Source C: Secondary fallback stored in `evaluations`
@@ -179,7 +287,9 @@ async function fetchCloudTeachersOnly(): Promise<TeacherAccount[]> {
       .select('*')
       .eq('task_title', TEACHER_REGISTRY_MARKER);
 
-    if (!error && data && data.length > 0) {
+    if (error) {
+      errors.push(`evaluations: ${error.message}`);
+    } else if (data && data.length > 0) {
       for (const row of data) {
         const email = (row.full_name || '').includes('@') ? row.full_name.trim().toLowerCase() : '';
         const fullName = row.student_name || '';
@@ -195,35 +305,65 @@ async function fetchCloudTeachersOnly(): Promise<TeacherAccount[]> {
         });
       }
     }
-  } catch {
-    // Ignore if table not present
+  } catch (err: any) {
+    errors.push(`evaluations: ${err?.message || 'network error'}`);
   }
 
-  return cloudTeachers;
+  // Source D: Tertiary fallback stored in `students` table with grade='__TEACHER__'
+  try {
+    const { data, error } = await supabase
+      .from('students')
+      .select('*')
+      .eq('grade', TEACHER_STUDENTS_GRADE_MARKER);
+
+    if (error) {
+      errors.push(`students: ${error.message}`);
+    } else if (data && data.length > 0) {
+      for (const row of data) {
+        const email = (row.full_name || '').includes('@') ? row.full_name.trim().toLowerCase() : '';
+        const fullName = (row.name || '').trim();
+        if (!email || !fullName) continue;
+        mergeTeacherIntoList(cloudTeachers, {
+          id: String(row.student_name || row.id || `teacher_${email}`),
+          fullName,
+          email,
+          department: row.section || 'ICT / CSS',
+          employeeId: '',
+          password: '',
+          createdAt: row.created_at || new Date().toISOString()
+        });
+      }
+    }
+  } catch (err: any) {
+    errors.push(`students: ${err?.message || 'network error'}`);
+  }
+
+  return { teachers: cloudTeachers, errors };
+}
+
+async function verifyTeacherReadableInCloud(normalizedEmail: string): Promise<boolean> {
+  try {
+    const { teachers } = await fetchCloudTeachersOnly();
+    return teachers.some((t) => t.email.trim().toLowerCase() === normalizedEmail);
+  } catch {
+    return false;
+  }
 }
 
 export async function syncTeacherToCloud(
   teacher: TeacherAccount
-): Promise<{ synced: boolean; error?: string }> {
+): Promise<{ synced: boolean; storageTable?: string; error?: string }> {
   const normalizedEmail = teacher.email.trim().toLowerCase();
   if (!normalizedEmail) {
     return { synced: false, error: 'Missing teacher email.' };
   }
 
-  // Avoid duplicate cloud entries if already present
-  try {
-    const existingCloud = await fetchCloudTeachersOnly();
-    const alreadyInCloud = existingCloud.some(
-      (t) => t.email.trim().toLowerCase() === normalizedEmail
-    );
-    if (alreadyInCloud) {
-      return { synced: true };
-    }
-  } catch {
-    // Proceed to attempt insert
+  // Avoid duplicate cloud entries if already readable from Supabase
+  if (await verifyTeacherReadableInCloud(normalizedEmail)) {
+    return { synced: true, storageTable: 'existing' };
   }
 
-  let lastError = '';
+  const attemptErrors: string[] = [];
 
   // 1. Try dedicated `teachers` table first
   const teachersRes = await trySmartInsert(
@@ -238,15 +378,20 @@ export async function syncTeacherToCloud(
       password: teacher.password || 'password123',
       created_at: teacher.createdAt || new Date().toISOString()
     },
-    teacher.fullName
+    teacher.fullName,
+    ['email']
   );
 
   if (teachersRes.success) {
-    return { synced: true };
+    if (await verifyTeacherReadableInCloud(normalizedEmail)) {
+      return { synced: true, storageTable: 'teachers' };
+    }
+    attemptErrors.push('teachers: row inserted but anonymous SELECT is blocked by RLS');
+  } else if (teachersRes.error) {
+    attemptErrors.push(`teachers: ${teachersRes.error}`);
   }
-  lastError = teachersRes.error || lastError;
 
-  // 2. Automatic zero-SQL fallback: persist in existing `student_scores` table using system registry marker
+  // 2. Automatic zero-SQL fallback: persist in `student_scores` using system registry marker
   const scoresRegistryRes = await trySmartInsert(
     'student_scores',
     {
@@ -272,13 +417,18 @@ export async function syncTeacherToCloud(
         }
       }
     },
-    teacher.fullName
+    teacher.fullName,
+    ['task_title']
   );
 
   if (scoresRegistryRes.success) {
-    return { synced: true };
+    if (await verifyTeacherReadableInCloud(normalizedEmail)) {
+      return { synced: true, storageTable: 'student_scores' };
+    }
+    attemptErrors.push('student_scores: row inserted but anonymous SELECT is blocked by RLS');
+  } else if (scoresRegistryRes.error) {
+    attemptErrors.push(`student_scores: ${scoresRegistryRes.error}`);
   }
-  lastError = scoresRegistryRes.error || lastError;
 
   // 3. Secondary fallback: persist in `evaluations` table
   const evalRegistryRes = await trySmartInsert(
@@ -293,23 +443,53 @@ export async function syncTeacherToCloud(
       grade: teacher.id,
       passed: true
     },
-    teacher.fullName
+    teacher.fullName,
+    ['task_title', 'student_name', 'full_name']
   );
 
   if (evalRegistryRes.success) {
-    return { synced: true };
+    if (await verifyTeacherReadableInCloud(normalizedEmail)) {
+      return { synced: true, storageTable: 'evaluations' };
+    }
+    attemptErrors.push('evaluations: row inserted but anonymous SELECT is blocked by RLS');
+  } else if (evalRegistryRes.error) {
+    attemptErrors.push(`evaluations: ${evalRegistryRes.error}`);
+  }
+
+  // 4. Tertiary fallback: persist in `students` table
+  const studentsRegistryRes = await trySmartInsert(
+    'students',
+    {
+      name: teacher.fullName,
+      full_name: normalizedEmail,
+      student_name: teacher.id,
+      section: teacher.department || 'Computer Systems Servicing / ICT',
+      score: 0,
+      grade: TEACHER_STUDENTS_GRADE_MARKER
+    },
+    teacher.fullName,
+    ['grade', 'name', 'full_name']
+  );
+
+  if (studentsRegistryRes.success) {
+    if (await verifyTeacherReadableInCloud(normalizedEmail)) {
+      return { synced: true, storageTable: 'students' };
+    }
+    attemptErrors.push('students: row inserted but anonymous SELECT is blocked by RLS');
+  } else if (studentsRegistryRes.error) {
+    attemptErrors.push(`students: ${studentsRegistryRes.error}`);
   }
 
   return {
     synced: false,
-    error: evalRegistryRes.error || lastError || 'Unable to sync teacher account to Supabase.'
+    error: attemptErrors[0] || 'Supabase blocked teacher sync (check Row Level Security or run the SQL Setup Script).'
   };
 }
 
 export async function ensureTeacherSyncedToCloud(
   teacher?: TeacherAccount
-): Promise<{ synced: boolean; error?: string }> {
-  let primaryResult: { synced: boolean; error?: string } = { synced: true };
+): Promise<{ synced: boolean; storageTable?: string; error?: string }> {
+  let primaryResult: { synced: boolean; storageTable?: string; error?: string } = { synced: true };
 
   if (teacher) {
     primaryResult = await syncTeacherToCloud(teacher);
@@ -336,9 +516,15 @@ export async function ensureTeacherSyncedToCloud(
 export async function fetchRegisteredTeachers(): Promise<TeacherAccount[]> {
   const teachers: TeacherAccount[] = [];
 
-  // 1. Fetch from Supabase cloud (dedicated table + automatic fallbacks)
+  // 1. Check URL invite parameter (?t=... or ?teacher=...) first so shared links always work instantly
+  const urlTeacher = getTeacherFromUrl();
+  if (urlTeacher) {
+    mergeTeacherIntoList(teachers, urlTeacher);
+  }
+
+  // 2. Fetch from Supabase cloud (dedicated table + automatic fallbacks)
   try {
-    const cloudTeachers = await fetchCloudTeachersOnly();
+    const { teachers: cloudTeachers } = await fetchCloudTeachersOnly();
     for (const t of cloudTeachers) {
       mergeTeacherIntoList(teachers, t);
     }
@@ -346,7 +532,7 @@ export async function fetchRegisteredTeachers(): Promise<TeacherAccount[]> {
     console.warn('Error fetching cloud teachers:', err);
   }
 
-  // 2. Merge from localStorage cache (filtering out any legacy prefilled teachers)
+  // 3. Merge from localStorage cache (filtering out any legacy prefilled teachers)
   try {
     const local = localStorage.getItem('depedqc_registered_teachers');
     if (local) {
@@ -426,7 +612,7 @@ export async function registerTeacherAccount(teacherData: {
     console.warn('Failed to save teacher to local storage:', e);
   }
 
-  // Sync to Supabase cloud (dedicated table with automatic fallback)
+  // Sync to Supabase cloud (with verified readback)
   const cloudSync = await syncTeacherToCloud(newTeacher);
 
   return {
@@ -435,7 +621,7 @@ export async function registerTeacherAccount(teacherData: {
     syncedToCloud: cloudSync.synced,
     syncWarning: cloudSync.synced
       ? undefined
-      : 'Saved on this device, but cloud sync did not complete. Students can still type your name manually or refresh once Supabase SQL setup is run.'
+      : `Saved locally, but Supabase sync failed (${cloudSync.error || 'RLS/table setup needed'}). Use "Copy Student Link" or run the SQL Setup Script in your Teacher Dashboard.`
   };
 }
 

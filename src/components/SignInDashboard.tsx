@@ -5,7 +5,8 @@ import {
   registerTeacherAccount,
   registerStudentAccount,
   loginStudentAccount,
-  ensureTeacherSyncedToCloud
+  ensureTeacherSyncedToCloud,
+  getTeacherFromUrl
 } from '../lib/supabase';
 import {
   GraduationCap,
@@ -59,7 +60,8 @@ export const SignInDashboard: React.FC<SignInDashboardProps> = ({
   const [isSubmittingStudent, setIsSubmittingStudent] = useState(false);
 
   // Registered Teachers List (dynamic)
-  const [teachers, setTeachers] = useState<TeacherAccount[]>([]);
+  const [linkedTeacher] = useState<TeacherAccount | null>(() => getTeacherFromUrl());
+  const [teachers, setTeachers] = useState<TeacherAccount[]>(() => (linkedTeacher ? [linkedTeacher] : []));
   const [isLoadingTeachers, setIsLoadingTeachers] = useState(false);
 
   // Teacher Form State - Default to 'login' (Sign In options first)
@@ -84,6 +86,16 @@ export const SignInDashboard: React.FC<SignInDashboardProps> = ({
     try {
       const list = await fetchRegisteredTeachers();
       setTeachers(list);
+
+      // Auto-select URL-linked teacher (from teacher's shared invite link) if none selected yet
+      if (linkedTeacher) {
+        const matched = list.find(
+          (t) => t.email.trim().toLowerCase() === linkedTeacher.email.trim().toLowerCase()
+        );
+        if (matched) {
+          setSelectedTeacherId((prev) => prev || matched.id);
+        }
+      }
     } catch (e) {
       console.warn('Failed to load teachers:', e);
     } finally {
@@ -352,6 +364,12 @@ export const SignInDashboard: React.FC<SignInDashboardProps> = ({
             <p className="text-xs sm:text-sm text-slate-400 max-w-md mx-auto">
               Please choose your role first to proceed to the sign in & registration dashboard.
             </p>
+            {linkedTeacher && (
+              <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-emerald-950/70 border border-emerald-700/60 text-emerald-300 text-xs font-semibold">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>Class Invite Link Active — Teacher: {linkedTeacher.fullName}</span>
+              </div>
+            )}
           </div>
 
           {/* Role Selection Cards Grid */}
