@@ -18,6 +18,7 @@ const LEGACY_PREFILLED_TEACHER_IDS = new Set([
 const TEACHER_REGISTRY_MARKER = '__SYSTEM_TEACHER_REGISTRY__';
 const STUDENT_REGISTRY_MARKER = '__SYSTEM_STUDENT_REGISTRY__';
 const TEACHER_STUDENTS_GRADE_MARKER = '__TEACHER__';
+const STUDENT_STUDENTS_GRADE_MARKER = '__STUDENT__';
 const REGISTRY_OS_TYPE = 'REGISTRY';
 
 function isRegistryRow(row: any): boolean {
@@ -27,6 +28,7 @@ function isRegistryRow(row: any): boolean {
     row.task_title === STUDENT_REGISTRY_MARKER ||
     row.os_type === REGISTRY_OS_TYPE ||
     row.grade === TEACHER_STUDENTS_GRADE_MARKER ||
+    row.grade === STUDENT_STUDENTS_GRADE_MARKER ||
     Boolean(row.details && typeof row.details === 'object' && row.details.registryType) ||
     row.task?.title === TEACHER_REGISTRY_MARKER ||
     row.task?.title === STUDENT_REGISTRY_MARKER
@@ -628,22 +630,41 @@ export async function registerTeacherAccount(teacherData: {
 function mergeStudentIntoList(list: StudentAccount[], candidate: StudentAccount): void {
   if (!candidate.lrn) return;
   const normalizedLrn = candidate.lrn.trim().toLowerCase();
-  if (!list.some((s) => s.lrn.trim().toLowerCase() === normalizedLrn)) {
-    list.push(candidate);
+  const idx = list.findIndex((s) => s.lrn.trim().toLowerCase() === normalizedLrn);
+  if (idx === -1) {
+    list.push({ ...candidate, lrn: candidate.lrn.trim() });
+  } else {
+    const existing = list[idx];
+    list[idx] = {
+      ...existing,
+      id: existing.id || candidate.id,
+      firstName: existing.firstName || candidate.firstName,
+      middleInitial: existing.middleInitial || candidate.middleInitial,
+      lastName: existing.lastName || candidate.lastName,
+      name: existing.name && existing.name !== 'Student' ? existing.name : candidate.name,
+      section: existing.section || candidate.section,
+      teacherId: existing.teacherId || candidate.teacherId,
+      teacherName: existing.teacherName || candidate.teacherName,
+      teacherEmail: existing.teacherEmail || candidate.teacherEmail,
+      password: existing.password || candidate.password,
+      createdAt: existing.createdAt || candidate.createdAt
+    };
   }
 }
 
-export async function fetchRegisteredStudents(): Promise<StudentAccount[]> {
-  const students: StudentAccount[] = [];
+async function fetchCloudStudentsOnly(): Promise<StudentAccount[]> {
+  const cloudStudents: StudentAccount[] = [];
 
-  // 1. Fetch from Supabase dedicated `student_accounts` table
+  // Source A: Dedicated `student_accounts` table
   try {
     const { data, error } = await supabase.from('student_accounts').select('*');
     if (!error && data && data.length > 0) {
       for (const row of data) {
-        mergeStudentIntoList(students, {
-          id: String(row.id || `student_${Date.now()}`),
-          lrn: row.lrn || row.student_id || '',
+        const lrn = String(row.lrn || row.student_id || '').trim();
+        if (!lrn) continue;
+        mergeStudentIntoList(cloudStudents, {
+          id: String(row.id || `student_${lrn}`),
+          lrn,
           firstName: row.first_name || '',
           middleInitial: row.middle_initial || '',
           lastName: row.last_name || '',
@@ -658,34 +679,59 @@ export async function fetchRegisteredStudents(): Promise<StudentAccount[]> {
       }
     }
   } catch {
-    // Graceful fallback if table does not exist
+    // Table may not exist yet
   }
 
-  // 2. Fetch from automatic cloud registry fallback in `student_scores`
+  // Source B: Automatic cloud registry fallback + student profiles inside `student_scores`
   try {
     const { data, error } = await supabase
       .from('student_scores')
       .select('*')
-      .eq('task_title', STUDENT_REGISTRY_MARKER);
+      .order('created_at', { ascending: false })
+      .limit(500);
 
     if (!error && data && data.length > 0) {
       for (const row of data) {
-        const embedded = row.details?.student;
-        if (embedded && embedded.lrn) {
-          mergeStudentIntoList(students, {
-            id: String(embedded.id || row.id || `student_${embedded.lrn}`),
-            lrn: embedded.lrn,
-            firstName: embedded.firstName || '',
-            middleInitial: embedded.middleInitial || '',
-            lastName: embedded.lastName || '',
-            name: embedded.name || row.student_name || 'Student',
-            section: embedded.section || row.section || '',
-            teacherId: embedded.teacherId || '',
-            teacherName: embedded.teacherName || row.teacher_name || '',
-            teacherEmail: embedded.teacherEmail || row.teacher_email || '',
-            password: embedded.password || '',
-            createdAt: embedded.createdAt || row.created_at || new Date().toISOString()
+        if (row.task_title === STUDENT_REGISTRY_MARKER || row.details?.registryType === 'student') {
+          const embedded = row.details?.student;
+          const lrn = String(embedded?.lrn || row.student_id || '').trim();
+          const name = String(embedded?.name || row.student_name || row.full_name || row.name || '').trim();
+          if (!lrn && !name) continue;
+          mergeStudentIntoList(cloudStudents, {
+            id: String(embedded?.id || row.id || `student_${lrn || name}`),
+            lrn: lrn || `ID-${String(row.id || Date.now()).slice(0, 8)}`,
+            firstName: embedded?.firstName || '',
+            middleInitial: embedded?.middleInitial || '',
+            lastName: embedded?.lastName || '',
+            name: name || 'Student',
+            section: embedded?.section || row.section || '',
+            teacherId: embedded?.teacherId || '',
+            teacherName: embedded?.teacherName || row.teacher_name || '',
+            teacherEmail: embedded?.teacherEmail || row.teacher_email || '',
+            password: embedded?.password || '',
+            createdAt: embedded?.createdAt || row.created_at || new Date().toISOString()
           });
+        } else if (!isRegistryRow(row)) {
+          // Also surface students who already submitted scores with an LRN/studentId
+          const sDetail = row.details?.student || {};
+          const lrn = String(row.student_id || sDetail.lrn || sDetail.studentId || '').trim();
+          const name = String(row.student_name || row.full_name || row.name || sDetail.name || '').trim();
+          if (lrn && name && name !== 'Anonymous Student' && name !== 'Test Student Record') {
+            mergeStudentIntoList(cloudStudents, {
+              id: `student_score_${lrn}`,
+              lrn,
+              firstName: row.first_name || sDetail.firstName || '',
+              middleInitial: row.middle_initial || sDetail.middleInitial || '',
+              lastName: row.last_name || sDetail.lastName || '',
+              name,
+              section: row.section || sDetail.section || '',
+              teacherId: sDetail.teacherId || '',
+              teacherName: row.teacher_name || sDetail.teacherName || '',
+              teacherEmail: row.teacher_email || sDetail.teacherEmail || '',
+              password: sDetail.password || '',
+              createdAt: row.created_at || new Date().toISOString()
+            });
+          }
         }
       }
     }
@@ -693,7 +739,243 @@ export async function fetchRegisteredStudents(): Promise<StudentAccount[]> {
     // Graceful fallback
   }
 
-  // 3. Merge from localStorage cache
+  // Source C: Secondary fallback stored in `evaluations`
+  try {
+    const { data, error } = await supabase
+      .from('evaluations')
+      .select('*')
+      .eq('task_title', STUDENT_REGISTRY_MARKER);
+
+    if (!error && data && data.length > 0) {
+      for (const row of data) {
+        let meta: any = {};
+        try {
+          if (row.full_name && String(row.full_name).startsWith('{')) {
+            meta = JSON.parse(row.full_name);
+          }
+        } catch {
+          meta = {};
+        }
+        const lrn = String(meta.lrn || '').trim();
+        const name = String(row.student_name || '').trim();
+        if (!lrn || !name) continue;
+        mergeStudentIntoList(cloudStudents, {
+          id: String(row.grade || row.id || `student_${lrn}`),
+          lrn,
+          firstName: meta.firstName || '',
+          middleInitial: meta.middleInitial || '',
+          lastName: meta.lastName || '',
+          name,
+          section: row.section || '',
+          teacherId: meta.teacherId || '',
+          teacherName: meta.teacherName || '',
+          teacherEmail: meta.teacherEmail || '',
+          password: meta.password || '',
+          createdAt: row.created_at || new Date().toISOString()
+        });
+      }
+    }
+  } catch {
+    // Graceful fallback
+  }
+
+  // Source D: Tertiary fallback stored in `students` with grade='__STUDENT__'
+  try {
+    const { data, error } = await supabase
+      .from('students')
+      .select('*')
+      .eq('grade', STUDENT_STUDENTS_GRADE_MARKER);
+
+    if (!error && data && data.length > 0) {
+      for (const row of data) {
+        let meta: any = {};
+        try {
+          if (row.full_name && String(row.full_name).startsWith('{')) {
+            meta = JSON.parse(row.full_name);
+          }
+        } catch {
+          meta = {};
+        }
+        const lrn = String(meta.lrn || row.student_name || '').trim();
+        const name = String(row.name || '').trim();
+        if (!lrn || !name) continue;
+        mergeStudentIntoList(cloudStudents, {
+          id: String(meta.id || row.id || `student_${lrn}`),
+          lrn,
+          firstName: meta.firstName || '',
+          middleInitial: meta.middleInitial || '',
+          lastName: meta.lastName || '',
+          name,
+          section: row.section || '',
+          teacherId: meta.teacherId || '',
+          teacherName: meta.teacherName || '',
+          teacherEmail: meta.teacherEmail || '',
+          password: meta.password || '',
+          createdAt: row.created_at || new Date().toISOString()
+        });
+      }
+    }
+  } catch {
+    // Graceful fallback
+  }
+
+  return cloudStudents;
+}
+
+async function verifyStudentReadableInCloud(normalizedLrn: string): Promise<boolean> {
+  try {
+    const cloud = await fetchCloudStudentsOnly();
+    return cloud.some((s) => s.lrn.trim().toLowerCase() === normalizedLrn);
+  } catch {
+    return false;
+  }
+}
+
+export async function syncStudentToCloud(
+  student: StudentAccount
+): Promise<{ synced: boolean; error?: string }> {
+  const normalizedLrn = student.lrn.trim().toLowerCase();
+  if (!normalizedLrn) return { synced: false, error: 'Missing LRN.' };
+
+  if (await verifyStudentReadableInCloud(normalizedLrn)) {
+    return { synced: true };
+  }
+
+  const attemptErrors: string[] = [];
+
+  // 1. Try dedicated `student_accounts` table first
+  const directInsert = await trySmartInsert(
+    'student_accounts',
+    {
+      id: student.id,
+      lrn: student.lrn,
+      first_name: student.firstName,
+      middle_initial: student.middleInitial || '',
+      last_name: student.lastName,
+      name: student.name,
+      section: student.section,
+      teacher_id: student.teacherId,
+      teacher_name: student.teacherName,
+      teacher_email: student.teacherEmail,
+      password: student.password,
+      created_at: student.createdAt
+    },
+    student.name,
+    ['lrn']
+  );
+
+  if (directInsert.success && (await verifyStudentReadableInCloud(normalizedLrn))) {
+    return { synced: true };
+  }
+  if (directInsert.error) attemptErrors.push(`student_accounts: ${directInsert.error}`);
+
+  // 2. Fallback to `student_scores` registry row
+  const scoresInsert = await trySmartInsert(
+    'student_scores',
+    {
+      student_name: student.name,
+      full_name: student.name,
+      name: student.name,
+      student_id: student.lrn,
+      teacher_name: student.teacherName,
+      teacher_email: student.teacherEmail,
+      section: student.section || 'General',
+      os_type: REGISTRY_OS_TYPE,
+      task_title: STUDENT_REGISTRY_MARKER,
+      total_earned: 0,
+      total_max: 0,
+      percentage: 0,
+      grade: 'STUDENT',
+      passed: true,
+      completion_time_seconds: 0,
+      details: {
+        registryType: 'student',
+        student
+      }
+    },
+    student.name,
+    ['task_title']
+  );
+
+  if (scoresInsert.success && (await verifyStudentReadableInCloud(normalizedLrn))) {
+    return { synced: true };
+  }
+  if (scoresInsert.error) attemptErrors.push(`student_scores: ${scoresInsert.error}`);
+
+  // 3. Secondary fallback to `evaluations`
+  const packedMeta = JSON.stringify({
+    id: student.id,
+    lrn: student.lrn,
+    firstName: student.firstName,
+    middleInitial: student.middleInitial || '',
+    lastName: student.lastName,
+    teacherId: student.teacherId,
+    teacherName: student.teacherName,
+    teacherEmail: student.teacherEmail,
+    password: student.password
+  });
+
+  const evalInsert = await trySmartInsert(
+    'evaluations',
+    {
+      student_name: student.name,
+      full_name: packedMeta,
+      section: student.section || 'General',
+      os_type: REGISTRY_OS_TYPE,
+      task_title: STUDENT_REGISTRY_MARKER,
+      score: 0,
+      grade: student.id,
+      passed: true
+    },
+    student.name,
+    ['task_title', 'student_name', 'full_name']
+  );
+
+  if (evalInsert.success && (await verifyStudentReadableInCloud(normalizedLrn))) {
+    return { synced: true };
+  }
+  if (evalInsert.error) attemptErrors.push(`evaluations: ${evalInsert.error}`);
+
+  // 4. Tertiary fallback to `students`
+  const studentsInsert = await trySmartInsert(
+    'students',
+    {
+      name: student.name,
+      full_name: packedMeta,
+      student_name: student.lrn,
+      section: student.section || 'General',
+      score: 0,
+      grade: STUDENT_STUDENTS_GRADE_MARKER
+    },
+    student.name,
+    ['grade', 'name', 'full_name']
+  );
+
+  if (studentsInsert.success && (await verifyStudentReadableInCloud(normalizedLrn))) {
+    return { synced: true };
+  }
+  if (studentsInsert.error) attemptErrors.push(`students: ${studentsInsert.error}`);
+
+  return {
+    synced: false,
+    error: attemptErrors[0] || 'Unable to sync student account to Supabase.'
+  };
+}
+
+export async function fetchRegisteredStudents(): Promise<StudentAccount[]> {
+  const students: StudentAccount[] = [];
+
+  // 1. Fetch from Supabase cloud (dedicated table + automatic fallbacks)
+  try {
+    const cloudStudents = await fetchCloudStudentsOnly();
+    for (const s of cloudStudents) {
+      mergeStudentIntoList(students, s);
+    }
+  } catch (err) {
+    console.warn('Error fetching cloud students:', err);
+  }
+
+  // 2. Merge from localStorage cache
   try {
     const local = localStorage.getItem('depedqc_registered_students');
     if (local) {
@@ -706,7 +988,67 @@ export async function fetchRegisteredStudents(): Promise<StudentAccount[]> {
     console.warn('Error reading local students:', e);
   }
 
+  // Sort newest registered first
+  students.sort((a, b) => {
+    const ta = new Date(a.createdAt || 0).getTime();
+    const tb = new Date(b.createdAt || 0).getTime();
+    return tb - ta;
+  });
+
   return students;
+}
+
+export async function deleteRegisteredStudentAccount(lrn: string): Promise<void> {
+  const cleanLrn = lrn.trim();
+  if (!cleanLrn) return;
+
+  // Remove from localStorage
+  try {
+    const stored = localStorage.getItem('depedqc_registered_students');
+    if (stored) {
+      const parsed: StudentAccount[] = JSON.parse(stored);
+      const filtered = parsed.filter((s) => s.lrn.trim().toLowerCase() !== cleanLrn.toLowerCase());
+      localStorage.setItem('depedqc_registered_students', JSON.stringify(filtered));
+    }
+  } catch {
+    // Ignore local storage errors
+  }
+
+  // Remove from Supabase tables (best-effort)
+  try {
+    await supabase.from('student_accounts').delete().eq('lrn', cleanLrn);
+  } catch {
+    // Ignore if table doesn't exist
+  }
+  try {
+    const { data } = await supabase
+      .from('student_scores')
+      .select('id, details, student_id')
+      .eq('task_title', STUDENT_REGISTRY_MARKER);
+    if (data && data.length > 0) {
+      const idsToDelete = data
+        .filter((row: any) => {
+          const rowLrn = String(row.details?.student?.lrn || row.student_id || '').trim().toLowerCase();
+          return rowLrn === cleanLrn.toLowerCase();
+        })
+        .map((row: any) => row.id)
+        .filter(Boolean);
+      if (idsToDelete.length > 0) {
+        await supabase.from('student_scores').delete().in('id', idsToDelete);
+      }
+    }
+  } catch {
+    // Ignore
+  }
+  try {
+    await supabase
+      .from('students')
+      .delete()
+      .eq('grade', STUDENT_STUDENTS_GRADE_MARKER)
+      .eq('student_name', cleanLrn);
+  } catch {
+    // Ignore
+  }
 }
 
 export async function registerStudentAccount(studentData: {
@@ -719,7 +1061,7 @@ export async function registerStudentAccount(studentData: {
   teacherName: string;
   teacherEmail: string;
   password: string;
-}): Promise<{ success: boolean; student?: StudentAccount; error?: string }> {
+}): Promise<{ success: boolean; student?: StudentAccount; error?: string; syncedToCloud?: boolean }> {
   const lrn = studentData.lrn.trim();
   if (!lrn) {
     return { success: false, error: 'Please enter your LRN Number.' };
@@ -766,56 +1108,10 @@ export async function registerStudentAccount(studentData: {
     console.warn('Failed to save student to local storage:', e);
   }
 
-  // Attempt save to dedicated `student_accounts` table first
-  const directInsert = await trySmartInsert(
-    'student_accounts',
-    {
-      id: newStudent.id,
-      lrn: newStudent.lrn,
-      first_name: newStudent.firstName,
-      middle_initial: newStudent.middleInitial,
-      last_name: newStudent.lastName,
-      name: newStudent.name,
-      section: newStudent.section,
-      teacher_id: newStudent.teacherId,
-      teacher_name: newStudent.teacherName,
-      teacher_email: newStudent.teacherEmail,
-      password: newStudent.password,
-      created_at: newStudent.createdAt
-    },
-    newStudent.name
-  );
+  // Sync to Supabase cloud with verified readback across fallbacks
+  const cloudSync = await syncStudentToCloud(newStudent);
 
-  // Automatic fallback to `student_scores` registry so student accounts also work across devices without extra SQL
-  if (!directInsert.success) {
-    await trySmartInsert(
-      'student_scores',
-      {
-        student_name: newStudent.name,
-        full_name: newStudent.name,
-        name: newStudent.name,
-        student_id: newStudent.lrn,
-        teacher_name: newStudent.teacherName,
-        teacher_email: newStudent.teacherEmail,
-        section: newStudent.section || 'General',
-        os_type: REGISTRY_OS_TYPE,
-        task_title: STUDENT_REGISTRY_MARKER,
-        total_earned: 0,
-        total_max: 0,
-        percentage: 0,
-        grade: 'STUDENT',
-        passed: true,
-        completion_time_seconds: 0,
-        details: {
-          registryType: 'student',
-          student: newStudent
-        }
-      },
-      newStudent.name
-    );
-  }
-
-  return { success: true, student: newStudent };
+  return { success: true, student: newStudent, syncedToCloud: cloudSync.synced };
 }
 
 export async function loginStudentAccount(
@@ -845,6 +1141,9 @@ export async function loginStudentAccount(
       error: 'Incorrect password. Please check your LRN Number and password.'
     };
   }
+
+  // Ensure previously local-only student accounts get published to Supabase so the teacher sees them
+  syncStudentToCloud(found).catch(() => {});
 
   return { success: true, student: found };
 }

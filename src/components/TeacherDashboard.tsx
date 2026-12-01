@@ -1,7 +1,9 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { TeacherAccount, EvaluationResult } from '../types';
+import { TeacherAccount, StudentAccount, EvaluationResult } from '../types';
 import {
   fetchStudentScoresFromSupabase,
+  fetchRegisteredStudents,
+  deleteRegisteredStudentAccount,
   ensureTeacherSyncedToCloud,
   buildTeacherInviteUrl,
   SQL_SETUP_SCRIPT
@@ -52,15 +54,17 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   onLaunchSimulator
 }) => {
   const [logs, setLogs] = useState<EvaluationResult[]>([]);
+  const [registeredStudents, setRegisteredStudents] = useState<StudentAccount[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [viewScope, setViewScope] = useState<'my_students' | 'all'>('my_students');
-  const [archiveFilter, setArchiveFilter] = useState<'active' | 'archived'>('active');
+  const [activeView, setActiveView] = useState<'students' | 'gradebook' | 'archived'>('students');
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedSection, setSelectedSection] = useState('ALL');
   const [selectedStatus, setSelectedStatus] = useState<'ALL' | 'PASS' | 'FAIL'>('ALL');
   const [selectedOS, setSelectedOS] = useState<'ALL' | 'win7' | 'win10' | 'win11'>('ALL');
   const [selectedStudentDetail, setSelectedStudentDetail] = useState<EvaluationResult | null>(null);
   const [recordToDelete, setRecordToDelete] = useState<EvaluationResult | null>(null);
+  const [studentAccountToDelete, setStudentAccountToDelete] = useState<StudentAccount | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [cloudSyncState, setCloudSyncState] = useState<{
     status: 'checking' | 'synced' | 'error';
@@ -91,7 +95,10 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const loadData = async () => {
     setIsLoading(true);
     try {
-      const records = await fetchStudentScoresFromSupabase();
+      const [records, studentAccounts] = await Promise.all([
+        fetchStudentScoresFromSupabase(),
+        fetchRegisteredStudents()
+      ]);
 
       // Read archived and deleted keys from local storage
       let archivedKeys: string[] = [];
@@ -120,8 +127,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         });
 
       setLogs(processed);
+      setRegisteredStudents(studentAccounts);
     } catch (e) {
-      console.warn('Failed to load student scores:', e);
+      console.warn('Failed to load student scores & accounts:', e);
     } finally {
       setIsLoading(false);
     }
@@ -360,29 +368,99 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     setLogs((prev) => [sampleRecord, ...prev]);
   };
 
-  // Filter logs
+  const matchesTeacherScope = (
+    assignedTeacherId?: string,
+    assignedTeacherName?: string,
+    assignedTeacherEmail?: string
+  ): boolean => {
+    if (viewScope === 'all') return true;
+    const studentTeacherEmail = (assignedTeacherEmail || '').trim().toLowerCase();
+    const studentTeacherName = (assignedTeacherName || '').trim().toLowerCase();
+    const myEmail = teacher.email.trim().toLowerCase();
+    const myName = teacher.fullName.trim().toLowerCase();
+
+    return (
+      (Boolean(studentTeacherEmail) && studentTeacherEmail === myEmail) ||
+      (Boolean(assignedTeacherId) && assignedTeacherId === teacher.id) ||
+      (Boolean(studentTeacherName) &&
+        Boolean(myName) &&
+        (studentTeacherName.includes(myName) || myName.includes(studentTeacherName)))
+    );
+  };
+
+  // Helper to look up latest simulation evaluation for a registered student account
+  const findLatestLogForStudent = (student: StudentAccount): EvaluationResult | undefined => {
+    const cleanLrn = student.lrn.trim().toLowerCase();
+    const cleanName = student.name.trim().toLowerCase();
+    return logs.find((r) => {
+      const logLrn = (r.student.studentId || r.student.lrn || '').trim().toLowerCase();
+      const logName = (r.student.name || '').trim().toLowerCase();
+      return (Boolean(cleanLrn) && logLrn === cleanLrn) || (Boolean(cleanName) && logName === cleanName);
+    });
+  };
+
+  const handleConfirmDeleteStudentAccount = async () => {
+    if (!studentAccountToDelete) return;
+    const target = studentAccountToDelete;
+    await deleteRegisteredStudentAccount(target.lrn);
+    setRegisteredStudents((prev) =>
+      prev.filter((s) => s.lrn.trim().toLowerCase() !== target.lrn.trim().toLowerCase())
+    );
+    setStudentAccountToDelete(null);
+    showToast(`Removed student account for ${target.name} (${target.lrn}).`);
+  };
+
+  // Filter registered student accounts
+  const filteredRegisteredStudents = useMemo(() => {
+    return registeredStudents.filter((student) => {
+      // 1. Teacher Scope
+      if (!matchesTeacherScope(student.teacherId, student.teacherName, student.teacherEmail)) {
+        return false;
+      }
+
+      // 2. Search Term (LRN, Name, Section, Teacher)
+      if (searchTerm.trim()) {
+        const term = searchTerm.toLowerCase();
+        const matchesLrn = student.lrn.toLowerCase().includes(term);
+        const matchesName = student.name.toLowerCase().includes(term);
+        const matchesSection = (student.section || '').toLowerCase().includes(term);
+        const matchesTeacher = (student.teacherName || '').toLowerCase().includes(term);
+        if (!matchesLrn && !matchesName && !matchesSection && !matchesTeacher) return false;
+      }
+
+      // 3. Section Filter
+      if (selectedSection !== 'ALL' && student.section !== selectedSection) {
+        return false;
+      }
+
+      // 4. Status Filter (based on latest evaluation)
+      if (selectedStatus !== 'ALL') {
+        const latestLog = findLatestLogForStudent(student);
+        if (selectedStatus === 'PASS' && (!latestLog || !latestLog.passed)) return false;
+        if (selectedStatus === 'FAIL' && (!latestLog || latestLog.passed)) return false;
+      }
+
+      return true;
+    });
+  }, [registeredStudents, logs, viewScope, teacher, searchTerm, selectedSection, selectedStatus]);
+
+  // Filter evaluation logs
   const filteredLogs = useMemo(() => {
     return logs.filter((record) => {
       // 0. Archive Status Filter
       const isArchived = Boolean(record.archived);
-      if (archiveFilter === 'active' && isArchived) return false;
-      if (archiveFilter === 'archived' && !isArchived) return false;
+      if (activeView === 'archived' && !isArchived) return false;
+      if (activeView !== 'archived' && isArchived) return false;
 
       // 1. Teacher Scope
-      if (viewScope === 'my_students') {
-        const studentTeacherEmail = (record.student.teacherEmail || '').trim().toLowerCase();
-        const studentTeacherName = (record.student.teacherName || '').trim().toLowerCase();
-        const myEmail = teacher.email.trim().toLowerCase();
-        const myName = teacher.fullName.trim().toLowerCase();
-
-        const isMatch =
-          (Boolean(studentTeacherEmail) && studentTeacherEmail === myEmail) ||
-          (Boolean(record.student.teacherId) && record.student.teacherId === teacher.id) ||
-          (Boolean(studentTeacherName) &&
-            Boolean(myName) &&
-            (studentTeacherName.includes(myName) || myName.includes(studentTeacherName)));
-
-        if (!isMatch) return false;
+      if (
+        !matchesTeacherScope(
+          record.student.teacherId,
+          record.student.teacherName,
+          record.student.teacherEmail
+        )
+      ) {
+        return false;
       }
 
       // 2. Search Term (Student ID, Name, Section)
@@ -408,16 +486,19 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
       return true;
     });
-  }, [logs, viewScope, teacher, searchTerm, selectedSection, selectedStatus, selectedOS]);
+  }, [logs, activeView, viewScope, teacher, searchTerm, selectedSection, selectedStatus, selectedOS]);
 
-  // Unique sections list for filtering
+  // Unique sections list for filtering (combined from accounts + evaluation logs)
   const uniqueSections = useMemo(() => {
     const set = new Set<string>();
+    registeredStudents.forEach((s) => {
+      if (s.section) set.add(s.section);
+    });
     logs.forEach((l) => {
       if (l.student.section) set.add(l.student.section);
     });
-    return Array.from(set);
-  }, [logs]);
+    return Array.from(set).sort();
+  }, [registeredStudents, logs]);
 
   const activeLogsCount = useMemo(() => {
     return logs.filter((l) => !l.archived).length;
@@ -426,6 +507,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const archivedLogsCount = useMemo(() => {
     return logs.filter((l) => Boolean(l.archived)).length;
   }, [logs]);
+
+  const scopedRegisteredCount = useMemo(() => {
+    return registeredStudents.filter((s) =>
+      matchesTeacherScope(s.teacherId, s.teacherName, s.teacherEmail)
+    ).length;
+  }, [registeredStudents, viewScope, teacher]);
 
   // Statistics
   const stats = useMemo(() => {
@@ -444,6 +531,48 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
   // Export to DepEd Formatted CSV
   const exportToCSV = () => {
+    if (activeView === 'students') {
+      if (filteredRegisteredStudents.length === 0) return;
+
+      const headers = [
+        'LRN Number',
+        'Student Full Name',
+        'Year & Section',
+        'Assigned Teacher',
+        'Teacher Email',
+        'Simulation Status',
+        'Latest Score (%)',
+        'Date Registered'
+      ];
+
+      const rows = filteredRegisteredStudents.map((s) => {
+        const latest = findLatestLogForStudent(s);
+        return [
+          `"${s.lrn}"`,
+          `"${s.name}"`,
+          `"${s.section || 'General'}"`,
+          `"${s.teacherName || teacher.fullName}"`,
+          `"${s.teacherEmail || ''}"`,
+          latest ? (latest.passed ? 'PASSED' : 'NEEDS IMPROVEMENT') : 'REGISTERED (NOT STARTED)',
+          latest ? `${latest.percentage}%` : 'N/A',
+          `"${new Date(s.createdAt || Date.now()).toLocaleString()}"`
+        ];
+      });
+
+      const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map((e) => e.join(','))].join('\n');
+      const encodedUri = encodeURI(csvContent);
+      const link = document.createElement('a');
+      link.setAttribute('href', encodedUri);
+      link.setAttribute(
+        'download',
+        `DepEdQC_Registered_Students_${teacher.fullName.replace(/\s+/g, '_')}_${new Date().toISOString().slice(0, 10)}.csv`
+      );
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      return;
+    }
+
     if (filteredLogs.length === 0) return;
 
     const headers = [
@@ -539,9 +668,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
           <button
             onClick={exportToCSV}
-            disabled={filteredLogs.length === 0}
+            disabled={activeView === 'students' ? filteredRegisteredStudents.length === 0 : filteredLogs.length === 0}
             className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold rounded-xl shadow-md flex items-center gap-1.5 transition-all cursor-pointer"
-            title="Export grades to CSV / Excel spreadsheet"
+            title="Export to CSV / Excel spreadsheet"
           >
             <Download className="w-4 h-4" />
             <span className="hidden sm:inline">Export CSV</span>
@@ -634,12 +763,16 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
           <div className="p-4 bg-slate-900 border border-slate-800 rounded-2xl shadow-sm space-y-1">
             <div className="flex items-center justify-between text-slate-400 text-xs font-semibold">
-              <span>{archiveFilter === 'active' ? 'Students Evaluated' : 'Archived Records'}</span>
+              <span>{activeView === 'archived' ? 'Archived Records' : 'Registered Students'}</span>
               <Users className="w-4 h-4 text-indigo-400" />
             </div>
-            <p className="text-2xl sm:text-3xl font-black text-white">{stats.total}</p>
+            <p className="text-2xl sm:text-3xl font-black text-white">
+              {activeView === 'archived' ? stats.total : scopedRegisteredCount}
+            </p>
             <p className="text-[10px] text-slate-500 font-medium">
-              {viewScope === 'my_students' ? 'Assigned to your account' : 'All student records'}
+              {activeView === 'archived'
+                ? 'Archived evaluation records'
+                : `${stats.total} completed simulation${stats.total === 1 ? '' : 's'}`}
             </p>
           </div>
 
@@ -687,32 +820,45 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 shadow-sm space-y-3">
           <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2">
-              {/* 1. Active vs Archived Records Tab Toggle */}
-              <div className="flex bg-slate-950 p-1 rounded-xl border border-slate-800 shrink-0">
+              {/* 1. Primary View Tabs: Student Accounts / Evaluation Scores / Archived */}
+              <div className="flex flex-wrap bg-slate-950 p-1 rounded-xl border border-slate-800 shrink-0 gap-1">
                 <button
                   type="button"
-                  onClick={() => setArchiveFilter('active')}
+                  onClick={() => setActiveView('students')}
                   className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
-                    archiveFilter === 'active'
+                    activeView === 'students'
+                      ? 'bg-sky-600 text-white shadow'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <IdCard className="w-3.5 h-3.5" />
+                  <span>Student Accounts ({scopedRegisteredCount})</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveView('gradebook')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
+                    activeView === 'gradebook'
                       ? 'bg-indigo-600 text-white shadow'
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
                   <Users className="w-3.5 h-3.5" />
-                  <span>Active Gradebook ({activeLogsCount})</span>
+                  <span>Evaluation Scores ({activeLogsCount})</span>
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => setArchiveFilter('archived')}
+                  onClick={() => setActiveView('archived')}
                   className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
-                    archiveFilter === 'archived'
+                    activeView === 'archived'
                       ? 'bg-amber-600 text-white shadow'
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
                   <FolderArchive className="w-3.5 h-3.5 text-amber-300" />
-                  <span>Archived Students ({archivedLogsCount})</span>
+                  <span>Archived ({archivedLogsCount})</span>
                 </button>
               </div>
 
@@ -738,7 +884,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  All Records ({logs.length})
+                  All ({activeView === 'students' ? registeredStudents.length : logs.length})
                 </button>
               </div>
             </div>
@@ -821,12 +967,153 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             </select>
 
             <span className="ml-auto text-[11px] text-slate-400">
-              Showing <strong>{filteredLogs.length}</strong> of {logs.length} results ({archiveFilter.toUpperCase()})
+              {activeView === 'students' ? (
+                <>
+                  Showing <strong>{filteredRegisteredStudents.length}</strong> of {registeredStudents.length} registered accounts
+                </>
+              ) : (
+                <>
+                  Showing <strong>{filteredLogs.length}</strong> of {logs.length} results ({activeView.toUpperCase()})
+                </>
+              )}
             </span>
           </div>
         </div>
 
-        {/* Student Results Table */}
+        {/* Main Data Table: Registered Student Accounts OR Evaluation Results */}
+        {activeView === 'students' ? (
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl shadow-xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-950/80 border-b border-slate-800 text-slate-400 uppercase tracking-wider text-[11px]">
+                    <th className="py-3.5 px-4 font-bold">LRN Number</th>
+                    <th className="py-3.5 px-4 font-bold">Student Full Name</th>
+                    <th className="py-3.5 px-4 font-bold">Year & Section</th>
+                    <th className="py-3.5 px-4 font-bold">Assigned Teacher</th>
+                    <th className="py-3.5 px-4 font-bold text-center">Simulation Status</th>
+                    <th className="py-3.5 px-4 font-bold">Registered</th>
+                    <th className="py-3.5 px-4 font-bold text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/80">
+                  {filteredRegisteredStudents.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-12 px-4 text-center">
+                        <div className="max-w-md mx-auto space-y-3">
+                          <div className="w-12 h-12 rounded-full bg-slate-800 flex items-center justify-center mx-auto text-slate-400">
+                            <IdCard className="w-6 h-6 text-sky-400" />
+                          </div>
+                          <p className="text-sm font-bold text-white">
+                            {viewScope === 'my_students'
+                              ? `No registered student accounts assigned to ${teacher.fullName} yet`
+                              : 'No registered student accounts found yet'}
+                          </p>
+                          <p className="text-xs text-slate-400">
+                            Share your <strong>Copy Student Link</strong> button above so students can register their 12-digit LRN under your name, then click <strong>Refresh</strong>.
+                          </p>
+                          {viewScope === 'my_students' && registeredStudents.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setViewScope('all')}
+                              className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer"
+                            >
+                              Show All Registered Students ({registeredStudents.length})
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredRegisteredStudents.map((student) => {
+                      const latestLog = findLatestLogForStudent(student);
+                      return (
+                        <tr
+                          key={student.id || student.lrn}
+                          className="hover:bg-slate-800/40 transition-colors"
+                        >
+                          <td className="py-3.5 px-4 font-mono font-semibold text-slate-300">
+                            <span className="px-2 py-1 bg-slate-950 rounded-lg border border-slate-800 text-[11px] inline-block">
+                              {student.lrn}
+                            </span>
+                          </td>
+                          <td className="py-3.5 px-4 font-bold text-white">
+                            {student.name}
+                          </td>
+                          <td className="py-3.5 px-4 text-slate-300">
+                            {student.section || 'General'}
+                          </td>
+                          <td className="py-3.5 px-4 text-slate-300">
+                            <div className="space-y-0.5">
+                              <span className="font-semibold text-indigo-300 block">
+                                {student.teacherName || 'Unassigned'}
+                              </span>
+                              {student.teacherEmail && (
+                                <span className="text-[10px] text-slate-500 font-mono">
+                                  {student.teacherEmail}
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-3.5 px-4 text-center">
+                            {latestLog ? (
+                              <span
+                                className={`px-2.5 py-1 rounded-full font-bold text-[10px] inline-flex items-center gap-1 border ${
+                                  latestLog.passed
+                                    ? 'bg-emerald-950/70 text-emerald-400 border-emerald-800/60'
+                                    : 'bg-rose-950/70 text-rose-400 border-rose-800/60'
+                                }`}
+                              >
+                                {latestLog.passed ? (
+                                  <CheckCircle2 className="w-3 h-3" />
+                                ) : (
+                                  <XCircle className="w-3 h-3" />
+                                )}
+                                <span>
+                                  {latestLog.percentage}% • {latestLog.passed ? 'PASSED' : 'FAILED'}
+                                </span>
+                              </span>
+                            ) : (
+                              <span className="px-2.5 py-1 bg-sky-950/60 text-sky-300 border border-sky-800/60 rounded-full font-semibold text-[10px] inline-flex items-center gap-1">
+                                <Clock className="w-3 h-3" />
+                                <span>Registered • Pending Task</span>
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-4 text-slate-400 text-[11px]">
+                            {student.createdAt ? new Date(student.createdAt).toLocaleString() : '—'}
+                          </td>
+                          <td className="py-3.5 px-4 text-right">
+                            <div className="flex items-center justify-end gap-1.5">
+                              {latestLog && (
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedStudentDetail(latestLog)}
+                                  className="px-2.5 py-1.5 bg-slate-800 hover:bg-indigo-600 text-slate-200 hover:text-white rounded-lg text-xs font-semibold transition-all inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <span>Scorecard</span>
+                                  <ChevronRight className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setStudentAccountToDelete(student)}
+                                className="p-1.5 bg-slate-800 hover:bg-rose-600 text-rose-400 hover:text-white rounded-lg transition-all cursor-pointer"
+                                title="Remove Student Account"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ) : (
         <div className="bg-slate-900 border border-slate-800 rounded-2xl shadow-xl overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
@@ -848,18 +1135,27 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                     <td colSpan={8} className="py-12 px-4 text-center">
                       <div className="max-w-md mx-auto space-y-3">
                         <div className="w-12 h-12 rounded-full bg-slate-800 flex items-center justify-center mx-auto text-slate-400">
-                          {archiveFilter === 'archived' ? <FolderArchive className="w-6 h-6 text-amber-400" /> : <Users className="w-6 h-6" />}
+                          {activeView === 'archived' ? <FolderArchive className="w-6 h-6 text-amber-400" /> : <Users className="w-6 h-6" />}
                         </div>
                         <p className="text-sm font-bold text-white">
-                          {archiveFilter === 'archived'
+                          {activeView === 'archived'
                             ? 'No archived student records found'
-                            : `No student results found for ${teacher.fullName}`}
+                            : `No completed simulations found for ${teacher.fullName}`}
                         </p>
                         <p className="text-xs text-slate-400">
-                          {archiveFilter === 'archived'
+                          {activeView === 'archived'
                             ? 'Archived student records will appear here when you click the Archive action on active students.'
-                            : `Students taking the simulation should select "${teacher.fullName}" from the teacher dropdown.`}
+                            : `Students who finish an OS installation task under "${teacher.fullName}" will appear here.`}
                         </p>
+                        {activeView === 'gradebook' && scopedRegisteredCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setActiveView('students')}
+                            className="px-4 py-2 bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer"
+                          >
+                            View {scopedRegisteredCount} Registered Student Account{scopedRegisteredCount === 1 ? '' : 's'}
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -996,6 +1292,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             </table>
           </div>
         </div>
+        )}
       </main>
 
       {/* DETAILED STUDENT SCORECARD MODAL */}
@@ -1212,6 +1509,60 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 <span>Permanently Delete</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* DELETE STUDENT ACCOUNT CONFIRMATION MODAL */}
+      {studentAccountToDelete && (
+        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in">
+          <div className="bg-slate-900 border border-rose-800/80 rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-5">
+            <div className="flex items-center gap-3 text-rose-400">
+              <div className="w-10 h-10 rounded-2xl bg-rose-950 border border-rose-800 flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5 text-rose-400" />
+              </div>
+              <div>
+                <h3 className="text-base font-extrabold text-white">Remove Student Account</h3>
+                <p className="text-xs text-rose-300 font-medium">Registered LRN Account</p>
+              </div>
+            </div>
+
+            <div className="p-4 bg-slate-950 rounded-2xl border border-slate-800 text-xs space-y-2">
+              <div className="flex justify-between">
+                <span className="text-slate-400 font-semibold">Student Name:</span>
+                <span className="font-bold text-white">{studentAccountToDelete.name}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-400 font-semibold">LRN Number:</span>
+                <span className="font-mono text-slate-200">{studentAccountToDelete.lrn}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-400 font-semibold">Year & Section:</span>
+                <span className="text-slate-300">{studentAccountToDelete.section || 'General'}</span>
+              </div>
+            </div>
+
+            <p className="text-xs text-slate-400 leading-relaxed">
+              Remove this registered student account from your class list? The student can re-register with their LRN anytime if needed.
+            </p>
+
+            <div className="flex items-center gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setStudentAccountToDelete(null)}
+                className="flex-1 py-2.5 px-4 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs rounded-xl transition-all cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteStudentAccount}
+                className="flex-1 py-2.5 px-4 bg-gradient-to-r from-rose-600 to-red-700 hover:from-rose-500 hover:to-red-600 text-white font-bold text-xs rounded-xl shadow-lg shadow-rose-600/20 transition-all cursor-pointer flex items-center justify-center gap-1.5"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Remove Account</span>
               </button>
             </div>
           </div>
