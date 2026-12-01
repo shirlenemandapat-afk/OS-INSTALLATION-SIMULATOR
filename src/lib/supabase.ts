@@ -1296,106 +1296,172 @@ GRANT ALL ON TABLE public.evaluations TO anon, authenticated, postgres, service_
 GRANT ALL ON TABLE public.students TO anon, authenticated, postgres, service_role;
 `;
 
+const inFlightScoreSaves = new Map<string, Promise<{ success: boolean; error?: string }>>();
+const recentSavedScoreFingerprints = new Map<string, number>();
+
+function buildScoreFingerprint(result: EvaluationResult): string {
+  const studentKey = (
+    result.student.studentId ||
+    result.student.lrn ||
+    result.student.name ||
+    'anon'
+  )
+    .trim()
+    .toLowerCase();
+  const osKey = (result.selectedOS || 'win10').toLowerCase();
+  const taskKey = (result.task?.title || 'os_task').trim().toLowerCase();
+  const earned = Number(result.totalEarned || 0);
+  const pct = Number(result.percentage || 0);
+  const duration = Number(result.completionTimeSeconds || 0);
+  return `${studentKey}|${osKey}|${taskKey}|${earned}|${pct}|${duration}`;
+}
+
+function isSameEvaluationAttempt(a: EvaluationResult, b: EvaluationResult): boolean {
+  const keyA = (a.student.studentId || a.student.lrn || a.student.name || '').trim().toLowerCase();
+  const keyB = (b.student.studentId || b.student.lrn || b.student.name || '').trim().toLowerCase();
+  const nameA = (a.student.name || '').trim().toLowerCase();
+  const nameB = (b.student.name || '').trim().toLowerCase();
+  if (keyA !== keyB && nameA !== nameB) return false;
+
+  const sameMetrics =
+    (a.selectedOS || '').toLowerCase() === (b.selectedOS || '').toLowerCase() &&
+    (a.task?.title || '').trim().toLowerCase() === (b.task?.title || '').trim().toLowerCase() &&
+    Number(a.percentage || 0) === Number(b.percentage || 0) &&
+    Number(a.totalEarned || 0) === Number(b.totalEarned || 0) &&
+    Math.abs(Number(a.completionTimeSeconds || 0) - Number(b.completionTimeSeconds || 0)) <= 5;
+
+  if (!sameMetrics) return false;
+
+  // Consider records within 5 minutes with identical student + OS + task + score + duration as duplicates
+  const timeA = Date.parse(a.timestamp);
+  const timeB = Date.parse(b.timestamp);
+  if (!Number.isNaN(timeA) && !Number.isNaN(timeB)) {
+    return Math.abs(timeA - timeB) <= 5 * 60 * 1000;
+  }
+
+  return true;
+}
+
 export async function saveStudentScoreToSupabase(result: EvaluationResult): Promise<{ success: boolean; error?: string }> {
-  // 1. Always save to LocalStorage cache first
-  try {
-    const existingStr = localStorage.getItem('os_simulator_student_logs');
-    const existingLogs: EvaluationResult[] = existingStr ? JSON.parse(existingStr) : [];
+  const fingerprint = buildScoreFingerprint(result);
 
-    // Check for existing record with same student and timestamp window
-    const isAlreadySaved = existingLogs.some(
-      (l) => l.student.name === result.student.name && l.timestamp === result.timestamp
-    );
-
-    if (!isAlreadySaved) {
-      existingLogs.unshift(result);
-      localStorage.setItem('os_simulator_student_logs', JSON.stringify(existingLogs.slice(0, 100)));
-    }
-  } catch (localStorageErr) {
-    console.warn('Failed to save to local cache:', localStorageErr);
+  // Deduplicate simultaneous or rapid repeat calls (e.g. App + DesktopSimulator + EvaluationDashboard)
+  const existingInFlight = inFlightScoreSaves.get(fingerprint);
+  if (existingInFlight) {
+    return existingInFlight;
   }
 
-  let successCount = 0;
-  let lastErrorMsg = '';
-  const fallbackName = result.student.name || 'Anonymous Student';
-
-  // A. Try `student_scores` table
-  const studentScoresPayload = {
-    student_name: fallbackName,
-    full_name: fallbackName,
-    name: fallbackName,
-    student_id: result.student.studentId || '',
-    first_name: result.student.firstName || '',
-    middle_initial: result.student.middleInitial || '',
-    last_name: result.student.lastName || '',
-    teacher_name: result.student.teacherName || '',
-    teacher_email: result.student.teacherEmail || '',
-    section: result.student.section || 'General',
-    os_type: (result.selectedOS || 'win10').toUpperCase(),
-    task_title: result.task?.title || 'OS Installation Task',
-    total_earned: Number(result.totalEarned || 0),
-    total_max: Number(result.totalMax || 100),
-    percentage: Number(result.percentage || 0),
-    grade: String(result.grade || 'N/A'),
-    passed: Boolean(result.passed),
-    completion_time_seconds: Number(result.completionTimeSeconds || 60),
-    details: {
-      scoreDetails: result.scoreDetails || [],
-      student: result.student
-    }
-  };
-
-  const scoresInsert = await trySmartInsert('student_scores', studentScoresPayload, fallbackName);
-  if (scoresInsert.success) {
-    successCount++;
-  } else if (scoresInsert.error) {
-    lastErrorMsg = scoresInsert.error;
-  }
-
-  // B. Try `evaluations` table
-  const evalPayload = {
-    student_name: fallbackName,
-    full_name: fallbackName,
-    name: fallbackName,
-    section: result.student.section || 'General',
-    os_type: (result.selectedOS || 'win10').toUpperCase(),
-    task_title: result.task?.title || 'OS Installation Task',
-    score: Number(result.percentage || 0),
-    grade: String(result.grade || 'N/A'),
-    passed: Boolean(result.passed)
-  };
-
-  const evalInsert = await trySmartInsert('evaluations', evalPayload, fallbackName);
-  if (evalInsert.success) {
-    successCount++;
-  } else if (evalInsert.error) {
-    lastErrorMsg = evalInsert.error;
-  }
-
-  // C. Try `students` table
-  const studentPayload = {
-    name: fallbackName,
-    full_name: fallbackName,
-    student_name: fallbackName,
-    section: result.student.section || 'General',
-    score: Number(result.percentage || 0),
-    grade: String(result.grade || 'N/A')
-  };
-
-  const studentInsert = await trySmartInsert('students', studentPayload, fallbackName);
-  if (studentInsert.success) {
-    successCount++;
-  } else if (studentInsert.error) {
-    lastErrorMsg = studentInsert.error;
-  }
-
-  if (successCount > 0) {
+  const lastSavedAt = recentSavedScoreFingerprints.get(fingerprint);
+  if (lastSavedAt && Date.now() - lastSavedAt < 5 * 60 * 1000) {
     return { success: true };
-  } else {
+  }
+
+  const savePromise = (async (): Promise<{ success: boolean; error?: string }> => {
+    // 1. Always save to LocalStorage cache first (deduplicated)
+    try {
+      const existingStr = localStorage.getItem('os_simulator_student_logs');
+      const existingLogs: EvaluationResult[] = existingStr ? JSON.parse(existingStr) : [];
+
+      const isAlreadySaved = existingLogs.some((l) => isSameEvaluationAttempt(l, result));
+
+      if (!isAlreadySaved) {
+        existingLogs.unshift(result);
+        localStorage.setItem('os_simulator_student_logs', JSON.stringify(existingLogs.slice(0, 100)));
+      }
+    } catch (localStorageErr) {
+      console.warn('Failed to save to local cache:', localStorageErr);
+    }
+
+    let lastErrorMsg = '';
+    const fallbackName = result.student.name || 'Anonymous Student';
+
+    // A. Primary write: `student_scores` table (stop here if successful so we don't duplicate across tables)
+    const studentScoresPayload = {
+      student_name: fallbackName,
+      full_name: fallbackName,
+      name: fallbackName,
+      student_id: result.student.studentId || result.student.lrn || '',
+      first_name: result.student.firstName || '',
+      middle_initial: result.student.middleInitial || '',
+      last_name: result.student.lastName || '',
+      teacher_name: result.student.teacherName || '',
+      teacher_email: result.student.teacherEmail || '',
+      section: result.student.section || 'General',
+      os_type: (result.selectedOS || 'win10').toUpperCase(),
+      task_title: result.task?.title || 'OS Installation Task',
+      total_earned: Number(result.totalEarned || 0),
+      total_max: Number(result.totalMax || 100),
+      percentage: Number(result.percentage || 0),
+      grade: String(result.grade || 'N/A'),
+      passed: Boolean(result.passed),
+      completion_time_seconds: Number(result.completionTimeSeconds || 60),
+      details: {
+        scoreDetails: result.scoreDetails || [],
+        student: result.student
+      }
+    };
+
+    const scoresInsert = await trySmartInsert('student_scores', studentScoresPayload, fallbackName);
+    if (scoresInsert.success) {
+      recentSavedScoreFingerprints.set(fingerprint, Date.now());
+      return { success: true };
+    }
+    if (scoresInsert.error) {
+      lastErrorMsg = scoresInsert.error;
+    }
+
+    // B. Fallback only if `student_scores` failed: try `evaluations` table
+    const evalPayload = {
+      student_name: fallbackName,
+      full_name: fallbackName,
+      name: fallbackName,
+      section: result.student.section || 'General',
+      os_type: (result.selectedOS || 'win10').toUpperCase(),
+      task_title: result.task?.title || 'OS Installation Task',
+      score: Number(result.percentage || 0),
+      grade: String(result.grade || 'N/A'),
+      passed: Boolean(result.passed)
+    };
+
+    const evalInsert = await trySmartInsert('evaluations', evalPayload, fallbackName);
+    if (evalInsert.success) {
+      recentSavedScoreFingerprints.set(fingerprint, Date.now());
+      return { success: true };
+    }
+    if (evalInsert.error) {
+      lastErrorMsg = evalInsert.error;
+    }
+
+    // C. Final fallback only if both failed: try `students` table
+    const studentPayload = {
+      name: fallbackName,
+      full_name: fallbackName,
+      student_name: fallbackName,
+      section: result.student.section || 'General',
+      score: Number(result.percentage || 0),
+      grade: String(result.grade || 'N/A')
+    };
+
+    const studentInsert = await trySmartInsert('students', studentPayload, fallbackName);
+    if (studentInsert.success) {
+      recentSavedScoreFingerprints.set(fingerprint, Date.now());
+      return { success: true };
+    }
+    if (studentInsert.error) {
+      lastErrorMsg = studentInsert.error;
+    }
+
     return {
       success: false,
       error: lastErrorMsg || 'Row Level Security (RLS) is blocking inserts. Disable RLS in Supabase SQL Editor.'
     };
+  })();
+
+  inFlightScoreSaves.set(fingerprint, savePromise);
+  try {
+    return await savePromise;
+  } finally {
+    inFlightScoreSaves.delete(fingerprint);
   }
 }
 
@@ -1415,10 +1481,12 @@ export async function fetchStudentScoresFromSupabase(): Promise<EvaluationResult
         .map((row) => {
           const studentDetail = row.details?.student || {};
           return {
+            id: row.id ? String(row.id) : undefined,
             student: {
               name: row.student_name || row.full_name || row.name || studentDetail.name || 'Anonymous Student',
               section: row.section || studentDetail.section || 'General',
-              studentId: row.student_id || studentDetail.studentId || '',
+              studentId: row.student_id || studentDetail.studentId || studentDetail.lrn || '',
+              lrn: row.student_id || studentDetail.lrn || studentDetail.studentId || '',
               firstName: row.first_name || studentDetail.firstName || '',
               middleInitial: row.middle_initial || studentDetail.middleInitial || '',
               lastName: row.last_name || studentDetail.lastName || '',
@@ -1464,6 +1532,7 @@ export async function fetchStudentScoresFromSupabase(): Promise<EvaluationResult
         dbResults = data
           .filter((row) => !isRegistryRow(row))
           .map((row) => ({
+            id: row.id ? String(row.id) : undefined,
             student: { name: row.student_name || row.full_name || row.name || 'Anonymous Student', section: row.section || 'General' },
             task: {
               id: 'task_eval',
@@ -1502,6 +1571,7 @@ export async function fetchStudentScoresFromSupabase(): Promise<EvaluationResult
         dbResults = data
           .filter((row) => !isRegistryRow(row))
           .map((row) => ({
+            id: row.id ? String(row.id) : undefined,
             student: { name: row.student_name || row.full_name || row.name || 'Anonymous Student', section: row.section || 'General' },
             task: {
               id: 'task_students',
@@ -1539,14 +1609,11 @@ export async function fetchStudentScoresFromSupabase(): Promise<EvaluationResult
     console.warn('Failed to read local storage logs:', e);
   }
 
-  // Combine and remove duplicates
-  const combined = [...dbResults];
-  for (const localItem of localResults) {
-    const exists = combined.some(
-      (dbItem) => dbItem.student.name === localItem.student.name && dbItem.timestamp === localItem.timestamp
-    );
-    if (!exists) {
-      combined.push(localItem);
+  // Deduplicate both cloud rows (from earlier multi-saves) and local storage copies
+  const combined: EvaluationResult[] = [];
+  for (const item of [...dbResults, ...localResults]) {
+    if (!combined.some((existing) => isSameEvaluationAttempt(existing, item))) {
+      combined.push(item);
     }
   }
 

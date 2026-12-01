@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { OSType, StudentInfo, TaskRequirement, SimulationState, EvaluationResult } from '../types';
 import { evaluateStudentConfig, exportToCSV } from '../data/tasks';
 import { saveStudentScoreToSupabase } from '../lib/supabase';
@@ -59,10 +59,11 @@ export const DesktopSimulator: React.FC<DesktopSimulatorProps> = ({
   // Supabase sync status
   const [syncStatus, setSyncStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
 
-  // Compute evaluation result if simulationState exists
-  const evaluationResult: EvaluationResult | null = simulationState 
-    ? evaluateStudentConfig(simulationState)
-    : null;
+  // Compute evaluation result if simulationState exists (memoized to prevent re-triggering saves on re-render)
+  const evaluationResult: EvaluationResult | null = useMemo(
+    () => (simulationState ? evaluateStudentConfig(simulationState) : null),
+    [simulationState]
+  );
 
   // Auto-sync result to Supabase when entering desktop with complete state
   useEffect(() => {
