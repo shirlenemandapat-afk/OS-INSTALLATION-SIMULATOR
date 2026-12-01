@@ -1323,23 +1323,30 @@ function isSameEvaluationAttempt(a: EvaluationResult, b: EvaluationResult): bool
   const nameB = (b.student.name || '').trim().toLowerCase();
   if (keyA !== keyB && nameA !== nameB) return false;
 
+  const durA = Number(a.completionTimeSeconds || 0);
+  const durB = Number(b.completionTimeSeconds || 0);
+  const sameDurationExact = durA === durB;
+  const closeDuration = Math.abs(durA - durB) <= 2;
+
   const sameMetrics =
     (a.selectedOS || '').toLowerCase() === (b.selectedOS || '').toLowerCase() &&
     (a.task?.title || '').trim().toLowerCase() === (b.task?.title || '').trim().toLowerCase() &&
     Number(a.percentage || 0) === Number(b.percentage || 0) &&
     Number(a.totalEarned || 0) === Number(b.totalEarned || 0) &&
-    Math.abs(Number(a.completionTimeSeconds || 0) - Number(b.completionTimeSeconds || 0)) <= 5;
+    closeDuration;
 
   if (!sameMetrics) return false;
 
-  // Consider records within 5 minutes with identical student + OS + task + score + duration as duplicates
+  // Duplicate saves of the exact same completion share identical completionTimeSeconds and happen within minutes.
+  // Genuine retries either differ in score/duration or happen after this window.
   const timeA = Date.parse(a.timestamp);
   const timeB = Date.parse(b.timestamp);
   if (!Number.isNaN(timeA) && !Number.isNaN(timeB)) {
-    return Math.abs(timeA - timeB) <= 5 * 60 * 1000;
+    const windowMs = sameDurationExact ? 5 * 60 * 1000 : 30 * 1000;
+    return Math.abs(timeA - timeB) <= windowMs;
   }
 
-  return true;
+  return sameDurationExact;
 }
 
 export async function saveStudentScoreToSupabase(result: EvaluationResult): Promise<{ success: boolean; error?: string }> {
@@ -1352,7 +1359,7 @@ export async function saveStudentScoreToSupabase(result: EvaluationResult): Prom
   }
 
   const lastSavedAt = recentSavedScoreFingerprints.get(fingerprint);
-  if (lastSavedAt && Date.now() - lastSavedAt < 5 * 60 * 1000) {
+  if (lastSavedAt && Date.now() - lastSavedAt < 2 * 60 * 1000) {
     return { success: true };
   }
 

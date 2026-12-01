@@ -39,7 +39,13 @@ import {
   AlertTriangle,
   Link2,
   Copy,
-  Database
+  Database,
+  TrendingUp,
+  TrendingDown,
+  History,
+  Trophy,
+  Minus,
+  ArrowRight
 } from 'lucide-react';
 
 interface TeacherDashboardProps {
@@ -62,6 +68,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const [selectedSection, setSelectedSection] = useState('ALL');
   const [selectedStatus, setSelectedStatus] = useState<'ALL' | 'PASS' | 'FAIL'>('ALL');
   const [selectedOS, setSelectedOS] = useState<'ALL' | 'win7' | 'win10' | 'win11'>('ALL');
+  const [selectedAttemptFilter, setSelectedAttemptFilter] = useState<'ALL' | 'RETRIED' | 'IMPROVED' | 'NOT_STARTED'>('ALL');
   const [selectedStudentDetail, setSelectedStudentDetail] = useState<EvaluationResult | null>(null);
   const [recordToDelete, setRecordToDelete] = useState<EvaluationResult | null>(null);
   const [studentAccountToDelete, setStudentAccountToDelete] = useState<StudentAccount | null>(null);
@@ -388,16 +395,143 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     );
   };
 
-  // Helper to look up latest simulation evaluation for a registered student account
-  const findLatestLogForStudent = (student: StudentAccount): EvaluationResult | undefined => {
-    const cleanLrn = student.lrn.trim().toLowerCase();
-    const cleanName = student.name.trim().toLowerCase();
-    return logs.find((r) => {
-      const logLrn = (r.student.studentId || r.student.lrn || '').trim().toLowerCase();
-      const logName = (r.student.name || '').trim().toLowerCase();
-      return (Boolean(cleanLrn) && logLrn === cleanLrn) || (Boolean(cleanName) && logName === cleanName);
+  const getRecordKey = (record: EvaluationResult): string =>
+    record.id || `${record.student.name}_${record.student.studentId || 'st'}_${record.timestamp}`;
+
+  // Return all active (non-archived) attempts for a student sorted chronologically: Attempt #1 -> #2 -> #3...
+  const getAttemptsForStudent = (studentLike: {
+    lrn?: string;
+    studentId?: string;
+    name?: string;
+  }): EvaluationResult[] => {
+    const cleanLrn = (studentLike.lrn || studentLike.studentId || '').trim().toLowerCase();
+    const cleanName = (studentLike.name || '').trim().toLowerCase();
+
+    const matched = logs
+      .map((log, originalIndex) => ({ log, originalIndex }))
+      .filter(({ log }) => {
+        if (log.archived) return false;
+        const logLrn = (log.student.studentId || log.student.lrn || '').trim().toLowerCase();
+        const logName = (log.student.name || '').trim().toLowerCase();
+        return (
+          (Boolean(cleanLrn) && Boolean(logLrn) && logLrn === cleanLrn) ||
+          (Boolean(cleanName) && logName === cleanName)
+        );
+      });
+
+    matched.sort((a, b) => {
+      const tA = Date.parse(a.log.timestamp);
+      const tB = Date.parse(b.log.timestamp);
+      if (!Number.isNaN(tA) && !Number.isNaN(tB) && tA !== tB) {
+        return tA - tB;
+      }
+      // logs are newest-first from Supabase, so higher index is older
+      return b.originalIndex - a.originalIndex;
     });
+
+    return matched.map((m) => m.log);
   };
+
+  const getStudentProgressSummary = (studentLike: {
+    lrn?: string;
+    studentId?: string;
+    name?: string;
+  }) => {
+    const attempts = getAttemptsForStudent(studentLike);
+    const attemptCount = attempts.length;
+    if (attemptCount === 0) {
+      return {
+        attempts,
+        attemptCount: 0,
+        firstLog: undefined as EvaluationResult | undefined,
+        latestLog: undefined as EvaluationResult | undefined,
+        bestLog: undefined as EvaluationResult | undefined,
+        improvement: null as number | null,
+        bestGain: null as number | null
+      };
+    }
+
+    const firstLog = attempts[0];
+    const latestLog = attempts[attemptCount - 1];
+    let bestLog = attempts[0];
+    for (const att of attempts) {
+      if (att.percentage >= bestLog.percentage) {
+        bestLog = att;
+      }
+    }
+
+    return {
+      attempts,
+      attemptCount,
+      firstLog,
+      latestLog,
+      bestLog,
+      improvement: attemptCount > 1 ? latestLog.percentage - firstLog.percentage : null,
+      bestGain: attemptCount > 1 ? bestLog.percentage - firstLog.percentage : null
+    };
+  };
+
+  // Precompute attempt number, best-score flag, and score delta for every active evaluation record
+  const attemptMetaByKey = useMemo(() => {
+    const meta = new Map<
+      string,
+      {
+        attemptNumber: number;
+        totalAttempts: number;
+        isBest: boolean;
+        prevDelta: number | null;
+        firstDelta: number | null;
+      }
+    >();
+
+    const groups = new Map<string, { log: EvaluationResult; originalIndex: number }[]>();
+
+    logs.forEach((log, originalIndex) => {
+      if (log.archived) return;
+      const lrn = (log.student.studentId || log.student.lrn || '').trim().toLowerCase();
+      const name = (log.student.name || 'anonymous').trim().toLowerCase();
+      const identityKey = lrn ? `lrn:${lrn}` : `name:${name}`;
+      const existing = groups.get(identityKey) || [];
+      existing.push({ log, originalIndex });
+      groups.set(identityKey, existing);
+    });
+
+    groups.forEach((entries) => {
+      entries.sort((a, b) => {
+        const tA = Date.parse(a.log.timestamp);
+        const tB = Date.parse(b.log.timestamp);
+        if (!Number.isNaN(tA) && !Number.isNaN(tB) && tA !== tB) {
+          return tA - tB;
+        }
+        return b.originalIndex - a.originalIndex;
+      });
+
+      let bestPct = -1;
+      let bestIndex = 0;
+      entries.forEach((entry, idx) => {
+        if (entry.log.percentage >= bestPct) {
+          bestPct = entry.log.percentage;
+          bestIndex = idx;
+        }
+      });
+
+      const totalAttempts = entries.length;
+      const firstPct = entries[0].log.percentage;
+
+      entries.forEach((entry, idx) => {
+        const key = getRecordKey(entry.log);
+        meta.set(key, {
+          attemptNumber: idx + 1,
+          totalAttempts,
+          isBest: idx === bestIndex && totalAttempts > 1,
+          prevDelta: idx > 0 ? entry.log.percentage - entries[idx - 1].log.percentage : null,
+          firstDelta: idx > 0 ? entry.log.percentage - firstPct : null
+        });
+      });
+    });
+
+    return meta;
+  }, [logs]);
 
   const handleConfirmDeleteStudentAccount = async () => {
     if (!studentAccountToDelete) return;
@@ -433,16 +567,43 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         return false;
       }
 
-      // 4. Status Filter (based on latest evaluation)
+      const progress = getStudentProgressSummary(student);
+
+      // 4. Status Filter (based on best score so retried passers count as passed)
       if (selectedStatus !== 'ALL') {
-        const latestLog = findLatestLogForStudent(student);
-        if (selectedStatus === 'PASS' && (!latestLog || !latestLog.passed)) return false;
-        if (selectedStatus === 'FAIL' && (!latestLog || latestLog.passed)) return false;
+        const refLog = progress.bestLog || progress.latestLog;
+        if (selectedStatus === 'PASS' && (!refLog || !refLog.passed)) return false;
+        if (selectedStatus === 'FAIL' && (!refLog || refLog.passed)) return false;
       }
+
+      // 5. OS Filter
+      if (selectedOS !== 'ALL') {
+        if (!progress.attempts.some((a) => a.selectedOS === selectedOS)) return false;
+      }
+
+      // 6. Attempt / Progress Filter
+      if (selectedAttemptFilter === 'RETRIED' && progress.attemptCount < 2) return false;
+      if (
+        selectedAttemptFilter === 'IMPROVED' &&
+        (progress.attemptCount < 2 || (progress.bestGain ?? 0) <= 0)
+      ) {
+        return false;
+      }
+      if (selectedAttemptFilter === 'NOT_STARTED' && progress.attemptCount > 0) return false;
 
       return true;
     });
-  }, [registeredStudents, logs, viewScope, teacher, searchTerm, selectedSection, selectedStatus]);
+  }, [
+    registeredStudents,
+    logs,
+    viewScope,
+    teacher,
+    searchTerm,
+    selectedSection,
+    selectedStatus,
+    selectedOS,
+    selectedAttemptFilter
+  ]);
 
   // Filter evaluation logs
   const filteredLogs = useMemo(() => {
@@ -484,9 +645,33 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       // 5. OS Filter
       if (selectedOS !== 'ALL' && record.selectedOS !== selectedOS) return false;
 
+      // 6. Attempt / Progress Filter
+      if (selectedAttemptFilter !== 'ALL') {
+        const meta = attemptMetaByKey.get(getRecordKey(record));
+        if (selectedAttemptFilter === 'RETRIED' && (!meta || meta.totalAttempts < 2)) return false;
+        if (
+          selectedAttemptFilter === 'IMPROVED' &&
+          (!meta || meta.totalAttempts < 2 || (meta.firstDelta ?? 0) <= 0)
+        ) {
+          return false;
+        }
+        if (selectedAttemptFilter === 'NOT_STARTED') return false;
+      }
+
       return true;
     });
-  }, [logs, activeView, viewScope, teacher, searchTerm, selectedSection, selectedStatus, selectedOS]);
+  }, [
+    logs,
+    activeView,
+    viewScope,
+    teacher,
+    searchTerm,
+    selectedSection,
+    selectedStatus,
+    selectedOS,
+    selectedAttemptFilter,
+    attemptMetaByKey
+  ]);
 
   // Unique sections list for filtering (combined from accounts + evaluation logs)
   const uniqueSections = useMemo(() => {
@@ -529,6 +714,48 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     return { total, passed, passRate, avgScore, honors };
   }, [filteredLogs]);
 
+  // Retry & Improvement summary across scoped students
+  const retryStats = useMemo(() => {
+    let retryingStudents = 0;
+    let improvedStudents = 0;
+    const seen = new Set<string>();
+
+    registeredStudents.forEach((student) => {
+      if (!matchesTeacherScope(student.teacherId, student.teacherName, student.teacherEmail)) return;
+      const key = `lrn:${student.lrn.trim().toLowerCase()}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+
+      const summary = getStudentProgressSummary(student);
+      if (summary.attemptCount >= 2) {
+        retryingStudents += 1;
+        if ((summary.bestGain ?? 0) > 0) {
+          improvedStudents += 1;
+        }
+      }
+    });
+
+    // Also include students who have evaluation logs without a matching registered account
+    logs.forEach((log) => {
+      if (log.archived) return;
+      if (!matchesTeacherScope(log.student.teacherId, log.student.teacherName, log.student.teacherEmail)) return;
+      const lrn = (log.student.studentId || log.student.lrn || '').trim().toLowerCase();
+      const key = lrn ? `lrn:${lrn}` : `name:${log.student.name.trim().toLowerCase()}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+
+      const summary = getStudentProgressSummary(log.student);
+      if (summary.attemptCount >= 2) {
+        retryingStudents += 1;
+        if ((summary.bestGain ?? 0) > 0) {
+          improvedStudents += 1;
+        }
+      }
+    });
+
+    return { retryingStudents, improvedStudents };
+  }, [registeredStudents, logs, viewScope, teacher]);
+
   // Export to DepEd Formatted CSV
   const exportToCSV = () => {
     if (activeView === 'students') {
@@ -540,21 +767,30 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         'Year & Section',
         'Assigned Teacher',
         'Teacher Email',
-        'Simulation Status',
+        'Total Attempts',
+        'First Score (%)',
         'Latest Score (%)',
+        'Best Score (%)',
+        'Improvement (%)',
+        'Simulation Status',
         'Date Registered'
       ];
 
       const rows = filteredRegisteredStudents.map((s) => {
-        const latest = findLatestLogForStudent(s);
+        const progress = getStudentProgressSummary(s);
+        const refLog = progress.bestLog || progress.latestLog;
         return [
           `"${s.lrn}"`,
           `"${s.name}"`,
           `"${s.section || 'General'}"`,
           `"${s.teacherName || teacher.fullName}"`,
           `"${s.teacherEmail || ''}"`,
-          latest ? (latest.passed ? 'PASSED' : 'NEEDS IMPROVEMENT') : 'REGISTERED (NOT STARTED)',
-          latest ? `${latest.percentage}%` : 'N/A',
+          progress.attemptCount,
+          progress.firstLog ? `${progress.firstLog.percentage}%` : 'N/A',
+          progress.latestLog ? `${progress.latestLog.percentage}%` : 'N/A',
+          progress.bestLog ? `${progress.bestLog.percentage}%` : 'N/A',
+          progress.bestGain !== null ? `${progress.bestGain > 0 ? '+' : ''}${progress.bestGain}%` : 'N/A',
+          refLog ? (refLog.passed ? 'PASSED' : 'NEEDS IMPROVEMENT') : 'REGISTERED (NOT STARTED)',
           `"${new Date(s.createdAt || Date.now()).toLocaleString()}"`
         ];
       });
@@ -565,7 +801,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       link.setAttribute('href', encodedUri);
       link.setAttribute(
         'download',
-        `DepEdQC_Registered_Students_${teacher.fullName.replace(/\s+/g, '_')}_${new Date().toISOString().slice(0, 10)}.csv`
+        `DepEdQC_Student_Progress_${teacher.fullName.replace(/\s+/g, '_')}_${new Date().toISOString().slice(0, 10)}.csv`
       );
       document.body.appendChild(link);
       link.click();
@@ -580,6 +816,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       'Student Full Name',
       'Year & Section',
       'Assigned Teacher',
+      'Attempt #',
+      'Total Attempts',
       'OS Evaluated',
       'Task Title',
       'Score Earned',
@@ -592,22 +830,27 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       'Record Status'
     ];
 
-    const rows = filteredLogs.map((r) => [
-      `"${r.student.studentId || 'N/A'}"`,
-      `"${r.student.name}"`,
-      `"${r.student.section}"`,
-      `"${r.student.teacherName || teacher.fullName}"`,
-      `"${(r.selectedOS || 'win10').toUpperCase()}"`,
-      `"${r.task?.title || 'OS Installation Task'}"`,
-      r.totalEarned,
-      r.totalMax,
-      `${r.percentage}%`,
-      r.grade,
-      r.passed ? 'PASSED' : 'NEEDS IMPROVEMENT',
-      r.completionTimeSeconds || 60,
-      `"${r.timestamp}"`,
-      r.archived ? 'ARCHIVED' : 'ACTIVE'
-    ]);
+    const rows = filteredLogs.map((r) => {
+      const meta = attemptMetaByKey.get(getRecordKey(r));
+      return [
+        `"${r.student.studentId || 'N/A'}"`,
+        `"${r.student.name}"`,
+        `"${r.student.section}"`,
+        `"${r.student.teacherName || teacher.fullName}"`,
+        meta ? meta.attemptNumber : 1,
+        meta ? meta.totalAttempts : 1,
+        `"${(r.selectedOS || 'win10').toUpperCase()}"`,
+        `"${r.task?.title || 'OS Installation Task'}"`,
+        r.totalEarned,
+        r.totalMax,
+        `${r.percentage}%`,
+        r.grade,
+        r.passed ? 'PASSED' : 'NEEDS IMPROVEMENT',
+        r.completionTimeSeconds || 60,
+        `"${r.timestamp}"`,
+        r.archived ? 'ARCHIVED' : 'ACTIVE'
+      ];
+    });
 
     const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map((e) => e.join(','))].join('\n');
     const encodedUri = encodeURI(csvContent);
@@ -798,20 +1041,23 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               {stats.avgScore}%
             </p>
             <p className="text-[10px] text-slate-500 font-medium">
-              Class mean percentage
+              {retryStats.retryingStudents > 0
+                ? `${retryStats.retryingStudents} retried • ${retryStats.improvedStudents} improved`
+                : 'Class mean percentage'}
             </p>
           </div>
 
           <div className="p-4 bg-slate-900 border border-slate-800 rounded-2xl shadow-sm space-y-1">
             <div className="flex items-center justify-between text-slate-400 text-xs font-semibold">
-              <span>High Honors (90%+)</span>
-              <Award className="w-4 h-4 text-amber-400" />
+              <span>Retrying & Growth</span>
+              <TrendingUp className="w-4 h-4 text-emerald-400" />
             </div>
-            <p className="text-2xl sm:text-3xl font-black text-amber-400">
-              {stats.honors}
+            <p className="text-2xl sm:text-3xl font-black text-emerald-400">
+              {retryStats.improvedStudents}
+              <span className="text-sm font-bold text-slate-400 ml-1">/ {retryStats.retryingStudents}</span>
             </p>
             <p className="text-[10px] text-slate-500 font-medium">
-              Excellence mastery level
+              Improved on retry • {stats.honors} high honors (90%+)
             </p>
           </div>
         </div>
@@ -966,6 +1212,18 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               <option value="win7">Windows 7</option>
             </select>
 
+            {/* Attempt / Progress Filter */}
+            <select
+              value={selectedAttemptFilter}
+              onChange={(e) => setSelectedAttemptFilter(e.target.value as any)}
+              className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1 text-slate-300 text-xs focus:outline-none focus:border-indigo-500"
+            >
+              <option value="ALL">All Progress</option>
+              <option value="RETRIED">Retried (2+ Attempts)</option>
+              <option value="IMPROVED">Improved Score</option>
+              {activeView === 'students' && <option value="NOT_STARTED">Not Started Yet</option>}
+            </select>
+
             <span className="ml-auto text-[11px] text-slate-400">
               {activeView === 'students' ? (
                 <>
@@ -990,9 +1248,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                     <th className="py-3.5 px-4 font-bold">LRN Number</th>
                     <th className="py-3.5 px-4 font-bold">Student Full Name</th>
                     <th className="py-3.5 px-4 font-bold">Year & Section</th>
-                    <th className="py-3.5 px-4 font-bold">Assigned Teacher</th>
-                    <th className="py-3.5 px-4 font-bold text-center">Simulation Status</th>
-                    <th className="py-3.5 px-4 font-bold">Registered</th>
+                    <th className="py-3.5 px-4 font-bold">Attempts & Progression</th>
+                    <th className="py-3.5 px-4 font-bold text-center">Best / Latest</th>
+                    <th className="py-3.5 px-4 font-bold">Last Active</th>
                     <th className="py-3.5 px-4 font-bold text-right">Actions</th>
                   </tr>
                 </thead>
@@ -1006,7 +1264,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                           </div>
                           <p className="text-sm font-bold text-white">
                             {viewScope === 'my_students'
-                              ? `No registered student accounts assigned to ${teacher.fullName} yet`
+                              ? `No registered student accounts match these filters for ${teacher.fullName}`
                               : 'No registered student accounts found yet'}
                           </p>
                           <p className="text-xs text-slate-400">
@@ -1015,7 +1273,10 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                           {viewScope === 'my_students' && registeredStudents.length > 0 && (
                             <button
                               type="button"
-                              onClick={() => setViewScope('all')}
+                              onClick={() => {
+                                setViewScope('all');
+                                setSelectedAttemptFilter('ALL');
+                              }}
                               className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer"
                             >
                               Show All Registered Students ({registeredStudents.length})
@@ -1026,11 +1287,20 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                     </tr>
                   ) : (
                     filteredRegisteredStudents.map((student) => {
-                      const latestLog = findLatestLogForStudent(student);
+                      const progress = getStudentProgressSummary(student);
+                      const { attempts, attemptCount, latestLog, bestLog, bestGain } = progress;
+                      const displayTrail =
+                        attempts.length <= 4
+                          ? attempts
+                          : [attempts[0], attempts[attempts.length - 2], attempts[attempts.length - 1]];
+
                       return (
                         <tr
                           key={student.id || student.lrn}
-                          className="hover:bg-slate-800/40 transition-colors"
+                          className={`hover:bg-slate-800/40 transition-colors ${latestLog ? 'cursor-pointer' : ''}`}
+                          onClick={() => {
+                            if (latestLog) setSelectedStudentDetail(latestLog);
+                          }}
                         >
                           <td className="py-3.5 px-4 font-mono font-semibold text-slate-300">
                             <span className="px-2 py-1 bg-slate-950 rounded-lg border border-slate-800 text-[11px] inline-block">
@@ -1038,60 +1308,137 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                             </span>
                           </td>
                           <td className="py-3.5 px-4 font-bold text-white">
-                            {student.name}
-                          </td>
-                          <td className="py-3.5 px-4 text-slate-300">
-                            {student.section || 'General'}
-                          </td>
-                          <td className="py-3.5 px-4 text-slate-300">
-                            <div className="space-y-0.5">
-                              <span className="font-semibold text-indigo-300 block">
-                                {student.teacherName || 'Unassigned'}
-                              </span>
-                              {student.teacherEmail && (
-                                <span className="text-[10px] text-slate-500 font-mono">
-                                  {student.teacherEmail}
+                            <div>
+                              <span>{student.name}</span>
+                              {student.teacherName && viewScope === 'all' && (
+                                <span className="block text-[10px] font-normal text-indigo-300/80">
+                                  Teacher: {student.teacherName}
                                 </span>
                               )}
                             </div>
                           </td>
-                          <td className="py-3.5 px-4 text-center">
-                            {latestLog ? (
-                              <span
-                                className={`px-2.5 py-1 rounded-full font-bold text-[10px] inline-flex items-center gap-1 border ${
-                                  latestLog.passed
-                                    ? 'bg-emerald-950/70 text-emerald-400 border-emerald-800/60'
-                                    : 'bg-rose-950/70 text-rose-400 border-rose-800/60'
-                                }`}
-                              >
-                                {latestLog.passed ? (
-                                  <CheckCircle2 className="w-3 h-3" />
-                                ) : (
-                                  <XCircle className="w-3 h-3" />
-                                )}
-                                <span>
-                                  {latestLog.percentage}% • {latestLog.passed ? 'PASSED' : 'FAILED'}
-                                </span>
-                              </span>
-                            ) : (
+                          <td className="py-3.5 px-4 text-slate-300">
+                            {student.section || 'General'}
+                          </td>
+                          <td className="py-3.5 px-4">
+                            {attemptCount === 0 ? (
                               <span className="px-2.5 py-1 bg-sky-950/60 text-sky-300 border border-sky-800/60 rounded-full font-semibold text-[10px] inline-flex items-center gap-1">
                                 <Clock className="w-3 h-3" />
-                                <span>Registered • Pending Task</span>
+                                <span>Registered • Not Started</span>
                               </span>
+                            ) : (
+                              <div className="space-y-1.5">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="px-2 py-0.5 bg-slate-950 border border-slate-700 rounded text-[10px] font-bold text-slate-200 inline-flex items-center gap-1">
+                                    <History className="w-3 h-3 text-indigo-400" />
+                                    <span>
+                                      {attemptCount} {attemptCount === 1 ? 'Attempt' : 'Attempts'}
+                                    </span>
+                                  </span>
+
+                                  {bestGain !== null && (
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold inline-flex items-center gap-0.5 border ${
+                                        bestGain > 0
+                                          ? 'bg-emerald-950/70 text-emerald-400 border-emerald-800/60'
+                                          : bestGain < 0
+                                          ? 'bg-rose-950/70 text-rose-400 border-rose-800/60'
+                                          : 'bg-slate-900 text-slate-400 border-slate-700'
+                                      }`}
+                                    >
+                                      {bestGain > 0 ? (
+                                        <TrendingUp className="w-3 h-3" />
+                                      ) : bestGain < 0 ? (
+                                        <TrendingDown className="w-3 h-3" />
+                                      ) : (
+                                        <Minus className="w-3 h-3" />
+                                      )}
+                                      <span>{bestGain > 0 ? `+${bestGain}%` : `${bestGain}%`}</span>
+                                    </span>
+                                  )}
+                                </div>
+
+                                {attemptCount > 1 && (
+                                  <div className="flex items-center flex-wrap gap-1 text-[10px] font-mono text-slate-300">
+                                    {displayTrail.map((att, trailIdx) => (
+                                      <React.Fragment key={getRecordKey(att) + trailIdx}>
+                                        {trailIdx > 0 && (
+                                          <ArrowRight className="w-2.5 h-2.5 text-slate-500 shrink-0" />
+                                        )}
+                                        {attempts.length > 4 && trailIdx === 1 && (
+                                          <>
+                                            <span className="text-slate-500">…</span>
+                                            <ArrowRight className="w-2.5 h-2.5 text-slate-500 shrink-0" />
+                                          </>
+                                        )}
+                                        <span
+                                          className={`px-1.5 py-0.2 rounded ${
+                                            att.passed
+                                              ? 'bg-emerald-950/50 text-emerald-300'
+                                              : 'bg-rose-950/50 text-rose-300'
+                                          }`}
+                                        >
+                                          {att.percentage}%
+                                        </span>
+                                      </React.Fragment>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-4 text-center">
+                            {bestLog && latestLog ? (
+                              <div className="space-y-1 inline-flex flex-col items-center">
+                                <span
+                                  className={`px-2.5 py-1 rounded-full font-bold text-[10px] inline-flex items-center gap-1 border ${
+                                    bestLog.passed
+                                      ? 'bg-emerald-950/70 text-emerald-400 border-emerald-800/60'
+                                      : 'bg-rose-950/70 text-rose-400 border-rose-800/60'
+                                  }`}
+                                >
+                                  {attemptCount > 1 ? (
+                                    <Trophy className="w-3 h-3 text-amber-400" />
+                                  ) : bestLog.passed ? (
+                                    <CheckCircle2 className="w-3 h-3" />
+                                  ) : (
+                                    <XCircle className="w-3 h-3" />
+                                  )}
+                                  <span>
+                                    {attemptCount > 1 ? `Best: ${bestLog.percentage}%` : `${bestLog.percentage}%`} •{' '}
+                                    {bestLog.passed ? 'PASSED' : 'FAILED'}
+                                  </span>
+                                </span>
+                                {attemptCount > 1 && latestLog.percentage !== bestLog.percentage && (
+                                  <span className="text-[10px] text-slate-400 font-mono">
+                                    Latest: {latestLog.percentage}%
+                                  </span>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="text-[11px] text-slate-500">—</span>
                             )}
                           </td>
                           <td className="py-3.5 px-4 text-slate-400 text-[11px]">
-                            {student.createdAt ? new Date(student.createdAt).toLocaleString() : '—'}
+                            {latestLog
+                              ? latestLog.timestamp
+                              : student.createdAt
+                              ? new Date(student.createdAt).toLocaleString()
+                              : '—'}
                           </td>
                           <td className="py-3.5 px-4 text-right">
-                            <div className="flex items-center justify-end gap-1.5">
+                            <div
+                              className="flex items-center justify-end gap-1.5"
+                              onClick={(e) => e.stopPropagation()}
+                            >
                               {latestLog && (
                                 <button
                                   type="button"
                                   onClick={() => setSelectedStudentDetail(latestLog)}
                                   className="px-2.5 py-1.5 bg-slate-800 hover:bg-indigo-600 text-slate-200 hover:text-white rounded-lg text-xs font-semibold transition-all inline-flex items-center gap-1 cursor-pointer"
+                                  title="View full attempt history and score progression"
                                 >
-                                  <span>Scorecard</span>
+                                  <span>{attemptCount > 1 ? `Progress (${attemptCount})` : 'Scorecard'}</span>
                                   <ChevronRight className="w-3.5 h-3.5" />
                                 </button>
                               )}
@@ -1160,9 +1507,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                     </td>
                   </tr>
                 ) : (
-                  filteredLogs.map((record, idx) => (
+                  filteredLogs.map((record, idx) => {
+                    const attemptMeta = attemptMetaByKey.get(getRecordKey(record));
+                    return (
                     <tr
-                      key={idx}
+                      key={getRecordKey(record) + '_' + idx}
                       className="hover:bg-slate-800/40 transition-colors group cursor-pointer"
                       onClick={() => setSelectedStudentDetail(record)}
                     >
@@ -1175,14 +1524,25 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
                       {/* Student Name */}
                       <td className="py-3.5 px-4 font-bold text-white">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <span>{record.student.name}</span>
+                          {attemptMeta && attemptMeta.totalAttempts > 1 && (
+                            <span className="text-[10px] bg-indigo-950/80 text-indigo-300 border border-indigo-800/60 px-1.5 py-0.2 rounded font-semibold">
+                              Attempt #{attemptMeta.attemptNumber} of {attemptMeta.totalAttempts}
+                            </span>
+                          )}
+                          {attemptMeta?.isBest && (
+                            <span className="text-[10px] bg-amber-500/15 text-amber-300 border border-amber-500/30 px-1.5 py-0.2 rounded font-bold inline-flex items-center gap-0.5">
+                              <Trophy className="w-2.5 h-2.5" />
+                              <span>Best</span>
+                            </span>
+                          )}
                           {record.archived && (
                             <span className="text-[9px] bg-amber-950/80 text-amber-400 border border-amber-800/60 px-1.5 py-0.2 rounded uppercase font-bold">
                               ARCHIVED
                             </span>
                           )}
-                          {record.percentage === 100 && (
+                          {record.percentage === 100 && !attemptMeta?.isBest && (
                             <span className="text-[10px] bg-amber-500/10 text-amber-400 border border-amber-500/20 px-1.5 py-0.2 rounded font-mono">
                               ★ 100%
                             </span>
@@ -1210,9 +1570,27 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                       {/* Score */}
                       <td className="py-3.5 px-4 text-center">
                         <div className="inline-block">
-                          <span className={`text-sm font-black ${record.passed ? 'text-emerald-400' : 'text-amber-400'}`}>
-                            {record.percentage}%
-                          </span>
+                          <div className="flex items-center justify-center gap-1">
+                            <span className={`text-sm font-black ${record.passed ? 'text-emerald-400' : 'text-amber-400'}`}>
+                              {record.percentage}%
+                            </span>
+                            {attemptMeta && attemptMeta.prevDelta !== null && (
+                              <span
+                                className={`text-[10px] font-bold px-1 py-0.2 rounded ${
+                                  attemptMeta.prevDelta > 0
+                                    ? 'bg-emerald-950/70 text-emerald-400'
+                                    : attemptMeta.prevDelta < 0
+                                    ? 'bg-rose-950/70 text-rose-400'
+                                    : 'bg-slate-800 text-slate-400'
+                                }`}
+                                title={`Change from Attempt #${attemptMeta.attemptNumber - 1}`}
+                              >
+                                {attemptMeta.prevDelta > 0
+                                  ? `+${attemptMeta.prevDelta}%`
+                                  : `${attemptMeta.prevDelta}%`}
+                              </span>
+                            )}
+                          </div>
                           <span className="text-[10px] text-slate-400 block font-mono">
                             {record.totalEarned}/{record.totalMax} pts
                           </span>
@@ -1286,7 +1664,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                         </div>
                       </td>
                     </tr>
-                  ))
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -1295,18 +1674,53 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         )}
       </main>
 
-      {/* DETAILED STUDENT SCORECARD MODAL */}
-      {selectedStudentDetail && (
+      {/* DETAILED STUDENT SCORECARD & PROGRESS HISTORY MODAL */}
+      {selectedStudentDetail && (() => {
+        const activeHistory = getAttemptsForStudent(selectedStudentDetail.student);
+        const selectedKey = getRecordKey(selectedStudentDetail);
+        const history = activeHistory.some((a) => getRecordKey(a) === selectedKey)
+          ? activeHistory
+          : [...activeHistory, selectedStudentDetail];
+        const currentAttemptIdx = Math.max(
+          0,
+          history.findIndex((a) => getRecordKey(a) === selectedKey)
+        );
+        const firstAttempt = history[0];
+        const bestAttempt = history.reduce(
+          (best, item) => (item.percentage >= best.percentage ? item : best),
+          history[0]
+        );
+        const netChange =
+          history.length > 1 ? selectedStudentDetail.percentage - firstAttempt.percentage : null;
+
+        // Compare criteria fixed vs Attempt #1 when viewing a retry
+        const fixedCriteria =
+          currentAttemptIdx > 0 &&
+          firstAttempt?.scoreDetails?.length > 0 &&
+          selectedStudentDetail.scoreDetails?.length > 0
+            ? selectedStudentDetail.scoreDetails.filter((item) => {
+                if (!item.passed) return false;
+                const firstItem = firstAttempt.scoreDetails.find((f) => f.item === item.item);
+                return Boolean(firstItem && !firstItem.passed);
+              })
+            : [];
+
+        return (
         <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in">
-          <div className="bg-slate-900 border border-slate-700 rounded-3xl max-w-2xl w-full shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
+          <div className="bg-slate-900 border border-slate-700 rounded-3xl max-w-3xl w-full shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
             {/* Modal Header */}
             <div className="bg-slate-950 px-6 py-4 border-b border-slate-800 flex items-center justify-between">
               <div>
                 <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-400">
-                  DepEd QC Student Evaluation Scorecard
+                  DepEd QC Student Evaluation Scorecard & Progress Tracker
                 </span>
-                <h3 className="text-base font-extrabold text-white flex items-center gap-2">
+                <h3 className="text-base font-extrabold text-white flex flex-wrap items-center gap-2">
                   <span>{selectedStudentDetail.student.name}</span>
+                  {history.length > 1 && (
+                    <span className="text-[10px] bg-indigo-950/80 text-indigo-300 border border-indigo-700/60 px-2 py-0.5 rounded-full font-bold">
+                      Viewing Attempt #{currentAttemptIdx + 1} of {history.length}
+                    </span>
+                  )}
                   {selectedStudentDetail.archived && (
                     <span className="text-[9px] bg-amber-950/80 text-amber-400 border border-amber-800 px-1.5 py-0.2 rounded font-bold">
                       ARCHIVED
@@ -1339,18 +1753,137 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                   </p>
                 </div>
                 <div>
-                  <span className="text-slate-500 text-[10px] font-bold uppercase">Assigned Teacher</span>
-                  <p className="font-bold text-slate-200 truncate">
-                    {selectedStudentDetail.student.teacherName || teacher.fullName}
+                  <span className="text-slate-500 text-[10px] font-bold uppercase">Best Score ({history.length} {history.length === 1 ? 'try' : 'tries'})</span>
+                  <p className="font-black text-sm text-amber-400 flex items-center gap-1">
+                    <Trophy className="w-3.5 h-3.5" />
+                    <span>{bestAttempt.percentage}%</span>
                   </p>
                 </div>
                 <div>
-                  <span className="text-slate-500 text-[10px] font-bold uppercase">Overall Grade</span>
+                  <span className="text-slate-500 text-[10px] font-bold uppercase">Selected Attempt</span>
                   <p className={`font-black text-sm ${selectedStudentDetail.passed ? 'text-emerald-400' : 'text-amber-400'}`}>
                     {selectedStudentDetail.percentage}% ({selectedStudentDetail.grade})
                   </p>
                 </div>
               </div>
+
+              {/* Retry Progress & Attempt Timeline */}
+              {history.length > 1 && (
+                <div className="p-4 bg-slate-950/90 border border-indigo-900/60 rounded-2xl space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <History className="w-4 h-4 text-indigo-400" />
+                      <span className="text-xs font-bold text-white uppercase tracking-wider">
+                        Retry Progress Timeline ({history.length} Attempts)
+                      </span>
+                    </div>
+                    {netChange !== null && (
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[11px] font-bold inline-flex items-center gap-1 border ${
+                          netChange > 0
+                            ? 'bg-emerald-950/70 text-emerald-400 border-emerald-800/60'
+                            : netChange < 0
+                            ? 'bg-rose-950/70 text-rose-400 border-rose-800/60'
+                            : 'bg-slate-900 text-slate-300 border-slate-700'
+                        }`}
+                      >
+                        {netChange > 0 ? (
+                          <TrendingUp className="w-3.5 h-3.5" />
+                        ) : netChange < 0 ? (
+                          <TrendingDown className="w-3.5 h-3.5" />
+                        ) : (
+                          <Minus className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {netChange > 0 ? `+${netChange}%` : `${netChange}%`} vs Attempt #1 ({firstAttempt.percentage}%)
+                        </span>
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Clickable Attempt Bars */}
+                  <div className="flex items-end gap-2 overflow-x-auto pb-1 pt-2">
+                    {history.map((att, idx) => {
+                      const isSelected = getRecordKey(att) === selectedKey;
+                      const isBestBar = getRecordKey(att) === getRecordKey(bestAttempt);
+                      const prevDelta = idx > 0 ? att.percentage - history[idx - 1].percentage : null;
+
+                      return (
+                        <button
+                          key={getRecordKey(att) + '_' + idx}
+                          type="button"
+                          onClick={() => setSelectedStudentDetail(att)}
+                          className={`flex-1 min-w-[92px] p-2.5 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between gap-2 ${
+                            isSelected
+                              ? 'bg-indigo-950/70 border-indigo-400 ring-1 ring-indigo-400/60 shadow-md'
+                              : 'bg-slate-900/90 border-slate-800 hover:border-slate-600'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-[10px] font-bold text-slate-300">#{idx + 1}</span>
+                            {isBestBar && (
+                              <span className="text-[9px] font-bold text-amber-300 flex items-center gap-0.5">
+                                <Trophy className="w-2.5 h-2.5" /> Best
+                              </span>
+                            )}
+                          </div>
+
+                          {/* Visual vertical progress bar */}
+                          <div className="h-14 w-full bg-slate-950 rounded-lg border border-slate-800/80 flex items-end p-1">
+                            <div
+                              className={`w-full rounded transition-all ${
+                                att.passed ? 'bg-emerald-500' : 'bg-amber-500'
+                              }`}
+                              style={{ height: `${Math.max(12, att.percentage)}%` }}
+                            />
+                          </div>
+
+                          <div className="space-y-0.5">
+                            <div className="flex items-center justify-between">
+                              <span className={`font-black text-xs ${att.passed ? 'text-emerald-400' : 'text-amber-400'}`}>
+                                {att.percentage}%
+                              </span>
+                              {prevDelta !== null && (
+                                <span
+                                  className={`text-[9px] font-bold ${
+                                    prevDelta > 0
+                                      ? 'text-emerald-400'
+                                      : prevDelta < 0
+                                      ? 'text-rose-400'
+                                      : 'text-slate-500'
+                                  }`}
+                                >
+                                  {prevDelta > 0 ? `+${prevDelta}%` : `${prevDelta}%`}
+                                </span>
+                              )}
+                            </div>
+                            <span className="block text-[9px] text-slate-400 uppercase font-mono">
+                              {att.selectedOS} • {att.timestamp.split(',')[0]}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Highlight criteria newly fixed since Attempt #1 */}
+                  {fixedCriteria.length > 0 && (
+                    <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center gap-1.5">
+                      <span className="text-[10px] font-bold text-emerald-400 uppercase tracking-wide">
+                        Fixed since Attempt #1:
+                      </span>
+                      {fixedCriteria.map((fc, i) => (
+                        <span
+                          key={i}
+                          className="px-2 py-0.5 bg-emerald-950/60 border border-emerald-800/60 text-emerald-300 rounded-md text-[10px] font-semibold"
+                        >
+                          ✓ {fc.item}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Task Details */}
               <div className="p-3 bg-indigo-950/30 border border-indigo-900/50 rounded-xl space-y-1">
@@ -1453,7 +1986,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* DELETE CONFIRMATION MODAL */}
       {recordToDelete && (
